@@ -67,7 +67,7 @@ zope-interface = "8.1.1"
 # Not used directly: floors for transitive dependencies with security fixes,
 # held below their next major (cbor2 <- webauthn, multidict <- aiohttp/yarl,
 # soupsieve <- beautifulsoup4) so an update doesn't pull in API breaks.
-cbor2 = "^5.9.0"
+cbor2 = "^6.3.0"
 multidict = "^6.9.1"
 soupsieve = "^2.9.0"
 # The fixed Pillow (<- androguard -> matplotlib) and dnspython (<- email-validator)
