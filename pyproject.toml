@@ -19,7 +19,7 @@ adsbxcot = {path = "vendor/adsbxcot-6.0.4-py3-none-any.whl"}
 androguard = "4.1.3"
 beautifulsoup4 = "4.14.2"
 colorlog = "6.10.1"
-datetime = "5.5"
+datetime = "6.0"
 # dulwich is only here for poetry (2.3.x needs >=0.25,<2); move the two together
 dulwich = "1.2.20"
 eventlet = "0.40.3"
