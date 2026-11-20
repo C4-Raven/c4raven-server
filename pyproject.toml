@@ -68,7 +68,7 @@ zope-interface = "8.1.1"
 # held below their next major (cbor2 <- webauthn, multidict <- aiohttp/yarl,
 # soupsieve <- beautifulsoup4) so an update doesn't pull in API breaks.
 cbor2 = "^5.9.0"
-multidict = "^6.9.1"
+multidict = "^7.1.0"
 soupsieve = "^2.9.0"
 # The fixed Pillow (<- androguard -> matplotlib) and dnspython (<- email-validator)
 # need Python >= 3.11; without these the lock keeps the old ones for 3.11-3.13 too.
