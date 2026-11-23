@@ -1,0 +1,16 @@
+# Weekly dependency update PRs for the Python package (pyproject.toml / poetry.lock).
+# Minor and patch bumps arrive grouped in one PR; each major bump gets its own PR.
+# Pins marked "DO NOT UPGRADE" in pyproject.toml (zope-event) are ignored here too.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      python-minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: zope-event
