@@ -120,7 +120,9 @@ def test_features_reports_meshtastic(app, users, mesh_setting):
     mesh_setting["RAVEN_ENABLE_MESHTASTIC"] = False
     features = root.get("/api/features").json
     assert features["meshtastic"] is False
-    assert set(features) == {"map", "meshtastic"}
+    # takServer: docs/tak-server-mode.md, "API additions"
+    assert set(features) == {"map", "meshtastic", "takServer"}
+    assert features["takServer"] is False
     mesh_setting["RAVEN_ENABLE_MESHTASTIC"] = True
     assert root.get("/api/features").json["meshtastic"] is True
 

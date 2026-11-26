@@ -25,6 +25,8 @@ from raven.models.Mission import Mission
 from raven.models.MissionChange import MissionChange
 from raven.models.MissionLogEntry import MissionLogEntry
 from raven.models.MissionRole import MissionRole
+from raven.tak import tak_mode
+from raven.tak.responses import handle_tak_errors
 
 
 def _can_view(mission: Mission, user=None) -> bool:
@@ -108,9 +110,25 @@ def _cot_item(cot) -> dict:
     return item
 
 
+def _tak_view(kind):
+    """TAK Server mode: the mission comes from TAK (raven/tak/missions.py)."""
+    from raven.tak import missions as tak_missions
+
+    name = request.args.get("name")
+    if not name:
+        return jsonify({"success": False, "error": gettext("Please specify a mission name")}), 400
+    name = bleach.clean(name)
+    if kind == "detail":
+        return tak_missions.api_detail(name)
+    return tak_missions.api_download(name, kind)
+
+
 @data_sync_api.route("/api/missions/detail")
 @auth_required()
+@handle_tak_errors
 def mission_detail():
+    if tak_mode():
+        return _tak_view('detail')
     mission = _get_mission()
     if not isinstance(mission, Mission):
         return mission
@@ -171,7 +189,10 @@ def mission_detail():
 
 @data_sync_api.route("/api/missions/archive")
 @auth_required()
+@handle_tak_errors
 def mission_archive():
+    if tak_mode():
+        return _tak_view('archive')
     mission = _get_mission()
     if not isinstance(mission, Mission):
         return mission
@@ -186,7 +207,10 @@ def mission_archive():
 
 @data_sync_api.route("/api/missions/kml")
 @auth_required()
+@handle_tak_errors
 def mission_kml():
+    if tak_mode():
+        return _tak_view('kml')
     mission = _get_mission()
     if not isinstance(mission, Mission):
         return mission

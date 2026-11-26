@@ -53,6 +53,9 @@ class User(db.Model, fsqla.FsUserMixin):
     cert_validity_days = db.Column(Integer, nullable=True)
     # JSON list of the admin areas a superadmin enabled for an admin_viewer
     admin_view_areas = db.Column(Text, nullable=True)
+    # Where the account comes from: NULL = Raven's own, "tak" = a TAK Server account linked on
+    # its first web login (TAK Server mode)
+    source = db.Column(String(16), nullable=True)
 
     video_streams = relationship("VideoStream", back_populates="user")
     euds = relationship("EUD", back_populates="user")

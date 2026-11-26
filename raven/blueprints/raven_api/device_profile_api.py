@@ -26,6 +26,8 @@ from raven.extensions import db, logger
 from raven.models.DeviceProfileFile import DeviceProfileFile
 from raven.models.DeviceProfiles import DeviceProfiles
 from raven.models.DeviceProfileSet import DeviceProfileSet, utcnow
+from raven.tak import tak_mode
+from raven.tak.responses import handle_tak_errors
 
 device_profile_api_blueprint = Blueprint("device_profile_api_blueprint", __name__)
 
@@ -165,7 +167,12 @@ def _name_taken():
 @device_profile_api_blueprint.route("/api/device-profiles", methods=["GET"])
 @auth_required()
 @admin_view("device_profiles")
+@handle_tak_errors
 def list_profile_sets():
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_list()
     profiles = db.session.query(DeviceProfileSet).order_by(func.lower(DeviceProfileSet.name)).all()
     return jsonify(device_profiles.profiles_to_dicts(profiles))
 
@@ -173,7 +180,12 @@ def list_profile_sets():
 @device_profile_api_blueprint.route("/api/device-profiles", methods=["POST"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def create_profile_set():
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_create()
     try:
         cleaned = device_profiles.validate_profile_input(request.get_json(silent=True))
     except ProfileValidationError as e:
@@ -193,7 +205,12 @@ def create_profile_set():
 @device_profile_api_blueprint.route("/api/device-profiles/<int:profile_id>", methods=["PUT"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def update_profile_set(profile_id):
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_update(profile_id)
     profile = _get_profile(profile_id)
     if profile is None:
         return _profile_not_found()
@@ -216,7 +233,12 @@ def update_profile_set(profile_id):
 @device_profile_api_blueprint.route("/api/device-profiles/<int:profile_id>", methods=["DELETE"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def delete_profile_set(profile_id):
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_delete(profile_id)
     profile = _get_profile(profile_id)
     if profile is None:
         return _profile_not_found()
@@ -247,7 +269,12 @@ def _copy_name(name: str) -> str:
 @device_profile_api_blueprint.route("/api/device-profiles/<int:profile_id>/duplicate", methods=["POST"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def duplicate_profile_set(profile_id):
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_duplicate(profile_id)
     source = _get_profile(profile_id)
     if source is None:
         return _profile_not_found()
@@ -298,7 +325,12 @@ def get_file_limits():
 @device_profile_api_blueprint.route("/api/device-profiles/<int:profile_id>/files", methods=["POST"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def upload_profile_files(profile_id):
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_upload_files(profile_id)
     profile = _get_profile(profile_id)
     if profile is None:
         return _profile_not_found()
@@ -357,7 +389,12 @@ def _get_file(profile_id, file_id):
 @device_profile_api_blueprint.route("/api/device-profiles/<int:profile_id>/files/<int:file_id>", methods=["GET"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def download_profile_file(profile_id, file_id):
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_download_file(profile_id, file_id)
     row = _get_file(profile_id, file_id)
     if row is None:
         return _error(gettext("File not found"), 404)
@@ -370,7 +407,12 @@ def download_profile_file(profile_id, file_id):
 @device_profile_api_blueprint.route("/api/device-profiles/<int:profile_id>/files/<int:file_id>", methods=["DELETE"])
 @auth_required()
 @roles_required("administrator")
+@handle_tak_errors
 def delete_profile_file(profile_id, file_id):
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+
+        return tak_profiles.api_delete_file(profile_id, file_id)
     row = _get_file(profile_id, file_id)
     if row is None:
         return _error(gettext("File not found"), 404)

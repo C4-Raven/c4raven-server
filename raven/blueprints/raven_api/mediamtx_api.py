@@ -42,6 +42,7 @@ from raven.login_lockout import is_locked
 from raven.models.VideoRecording import VideoRecording
 from raven.models.VideoStream import VideoStream
 from raven.recordings import contained_recording_path
+from raven.tak import tak_mode
 
 mediamtx_api_blueprint = Blueprint("mediamtx_api_blueprint", __name__)
 
@@ -632,6 +633,14 @@ def _apply_body(settings: dict, body: dict, admin: bool) -> None:
         settings[name] = bleach.clean(value) if isinstance(value, str) else value
 
 
+def _publish_to_tak(stream) -> None:
+    """TAK Server mode: a new stream also goes into TAK's video list, for its EUDs."""
+    if tak_mode():
+        from raven.tak import video as tak_video
+
+        tak_video.publish(stream)
+
+
 @mediamtx_api_blueprint.route("/api/mediamtx/stream/add", methods=["POST"])
 @mediamtx_api_blueprint.route("/api/mediamtx/stream/update", methods=["PATCH"])
 @auth_required()
@@ -664,6 +673,10 @@ def add_update_stream():
             )
 
         updating = request.path.endswith("update")
+        if updating and stream is None and tak_mode():
+            from raven.tak.responses import tak_conflict
+
+            return tak_conflict(gettext("TAK Server's own video connections are edited in TAK Server"))
         if updating and stream is None:
             return jsonify({"success": False, "error": gettext("Path %(path)s not found", path=path)}), 400
 
@@ -703,6 +716,9 @@ def add_update_stream():
             db.session.add(new_stream)
         db.session.commit()
 
+        if new_stream is not None:
+            _publish_to_tak(new_stream)
+
         if any(isinstance(key, str) and key.lower() == "record" for key in body) and stream.web_path:
             set_web_copy_recording(stream.web_path, bool(settings.get("record")))
 
@@ -721,6 +737,12 @@ def delete_stream():
         return jsonify({"success": False, "error": gettext("Please specify a path name")}), 400
 
     stream = db.session.get(VideoStream, path)
+    if stream is None and tak_mode():
+        # One of TAK Server's own video connections (its uid is the path the UI got)
+        from raven.tak import video as tak_video
+        from raven.tak.responses import handle_tak_errors
+
+        return handle_tak_errors(tak_video.api_delete_tak)(path)
     if stream is None:
         return jsonify({"success": False, "error": gettext("Path %(path)s not found", path=path)}), 400
     if not can_manage_stream(current_user, stream):
@@ -754,6 +776,10 @@ def delete_stream():
     db.session.flush()
     db.session.delete(stream)
     db.session.commit()
+    if tak_mode():
+        from raven.tak import video as tak_video
+
+        tak_video.unpublish(stream)
 
     if response.status_code == 404:
         return "", 200

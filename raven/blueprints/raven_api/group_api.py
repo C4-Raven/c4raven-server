@@ -34,6 +34,8 @@ from raven.group_policy import (
 from raven.models.DataPackageGroup import DataPackageGroup
 from raven.models.Group import ACCESS_DIRECTIONS, Group
 from raven.models.GroupUser import GroupUser
+from raven.tak import groups as tak_groups
+from raven.tak import tak_mode
 
 __all__ = ["group_api", "PAIRWISE_PREFIX"]
 
@@ -281,6 +283,8 @@ def _not_pairwise():
 @group_api.route("/api/groups", methods=["GET"])
 @admin_view("groups", "users")
 def get_groups():
+    if tak_mode():
+        return tak_groups.get_groups()
     if _ldap_enabled():
         return _ldap_refusal()
     query = db.session.query(Group).filter(_not_pairwise())
@@ -335,6 +339,8 @@ def _ldap_groups_for_current_user():
 @group_api.route("/api/groups/all", methods=["GET"])
 @auth_required()
 def get_all_groups():
+    if tak_mode():
+        return tak_groups.get_all_groups()
     is_admin = current_user.has_role("administrator")
     if _ldap_enabled():
         try:
@@ -367,6 +373,8 @@ def get_all_groups():
 @group_api.route("/api/groups/members", methods=["GET"])
 @admin_view("groups", "users")
 def get_group_members():
+    if tak_mode():
+        return tak_groups.get_group_members()
     if _ldap_enabled():
         return _ldap_refusal()
     name = request.args.get("name")
@@ -392,6 +400,8 @@ def get_group_members():
 @group_api.route("/api/groups/members", methods=["DELETE"])
 @roles_required("administrator")
 def remove_user_from_group():
+    if tak_mode():
+        return tak_groups.remove_user_from_group()
     if _ldap_enabled():
         return _ldap_refusal()
     username = request.args.get("username")
@@ -464,6 +474,8 @@ def _pairwise_refusal_remove():
 @group_api.route("/api/groups/members", methods=["PATCH"])
 @roles_required("administrator")
 def update_group_member():
+    if tak_mode():
+        return tak_groups.update_group_member()
     if _ldap_enabled():
         return _ldap_refusal()
     data = request.get_json(silent=True) or {}
@@ -566,6 +578,8 @@ def update_group_member():
 @group_api.route("/api/groups", methods=["POST"])
 @roles_required("administrator")
 def add_group():
+    if tak_mode():
+        return tak_groups.add_group()
     if _ldap_enabled():
         return _ldap_refusal(gettext("LDAP is enabled, please use your LDAP server to add groups"))
     data = request.get_json(silent=True) or {}
@@ -616,6 +630,8 @@ def add_group():
 @group_api.route("/api/groups/policy", methods=["PATCH"])
 @roles_required("administrator")
 def update_group_policy():
+    if tak_mode():
+        return tak_groups.policies()
     if _ldap_enabled():
         return _ldap_refusal()
     data = request.get_json(silent=True) or {}
@@ -667,6 +683,8 @@ def update_group_policy():
 @group_api.route("/api/groups/policy/apply", methods=["POST"])
 @roles_required("administrator")
 def apply_group_auto_join():
+    if tak_mode():
+        return tak_groups.policies()
     if _ldap_enabled():
         return _ldap_refusal()
     data = request.get_json(silent=True) or {}
@@ -716,6 +734,8 @@ def apply_group_auto_join():
 @group_api.route("/api/groups", methods=["PUT"])
 @roles_required("administrator")
 def add_user_to_group():
+    if tak_mode():
+        return tak_groups.add_user_to_group()
     if _ldap_enabled():
         return _ldap_refusal(gettext("LDAP is enabled, please use your LDAP server to add users to groups"))
     data = request.get_json(silent=True) or {}
@@ -773,6 +793,8 @@ def add_user_to_group():
 @group_api.route("/api/groups", methods=["DELETE"])
 @roles_required("administrator")
 def delete_group():
+    if tak_mode():
+        return tak_groups.delete_group()
     if _ldap_enabled():
         return _ldap_refusal(gettext("LDAP is enabled, please use your LDAP server to delete groups"))
     group_name = request.args.get("group_name")
@@ -838,6 +860,8 @@ def _enabled_rows_clause():
 @group_api.route("/api/users/visibility", methods=["GET"])
 @admin_view("groups")
 def get_user_visibility():
+    if tak_mode():
+        return tak_groups.visibility()
     if _ldap_enabled():
         return _ldap_refusal()
     User = _user_model()
@@ -923,6 +947,8 @@ def _set_membership(user, group, direction, present: bool):
 @group_api.route("/api/users/visibility", methods=["PUT"])
 @roles_required("administrator")
 def set_user_visibility():
+    if tak_mode():
+        return tak_groups.visibility()
     if _ldap_enabled():
         return _ldap_refusal()
     data = request.get_json(silent=True) or {}
@@ -979,6 +1005,8 @@ def set_user_visibility():
 @group_api.route("/api/users/visibility", methods=["DELETE"])
 @roles_required("administrator")
 def remove_user_visibility():
+    if tak_mode():
+        return tak_groups.visibility()
     if _ldap_enabled():
         return _ldap_refusal()
     source = request.args.get("source")

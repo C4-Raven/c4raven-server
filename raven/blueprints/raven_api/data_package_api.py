@@ -22,6 +22,8 @@ from raven.extensions import db, logger
 from raven.group_isolation import resolve_group_names
 from raven.models.Certificate import Certificate
 from raven.models.DataPackage import DataPackage
+from raven.tak import tak_mode
+from raven.tak.responses import handle_tak_errors
 
 data_package_api = Blueprint("data_package_api", __name__)
 
@@ -50,7 +52,12 @@ def _find(file_hash):
 
 @data_package_api.route("/api/data_packages", methods=["GET"])
 @auth_required()
+@handle_tak_errors
 def get_data_packages():
+    if tak_mode():
+        from raven.tak import datapackages as tak_packages
+
+        return tak_packages.api_list()
     query = db.session.query(DataPackage)
     for field in ("filename", "hash", "creator_uid", "keywords", "mime_type", "size", "tool"):
         query = search(query, DataPackage, field)
@@ -60,17 +67,27 @@ def get_data_packages():
 
 @data_package_api.route("/api/data_packages", methods=["POST"])
 @auth_required()
+@handle_tak_errors
 def upload_data_package():
+    if tak_mode():
+        from raven.tak import datapackages as tak_packages
+
+        return tak_packages.api_upload()
     return _marti().data_package_share()
 
 
 @data_package_api.route("/api/data_packages", methods=["PATCH"])
 @auth_required()
+@handle_tak_errors
 def edit_data_package():
     from raven.forms.data_package_form import DataPackageUpdateForm
 
     if not _is_admin():
         return _admin_required()
+    if tak_mode():
+        from raven.tak import datapackages as tak_packages
+
+        return tak_packages.api_unsupported("installing data packages on enrollment or connection (device profiles)")
     form = DataPackageUpdateForm(formdata=ImmutableMultiDict(request.get_json(silent=True) or {}))
     if not form.validate():
         return jsonify({"success": False, "errors": form.errors}), 400
@@ -96,9 +113,16 @@ def edit_data_package():
 
 @data_package_api.route("/api/data_packages", methods=["DELETE"])
 @auth_required()
+@handle_tak_errors
 def delete_data_package():
     """Owner, owning-EUD user or admin only; removes the row and its <hash>.zip."""
     file_hash = request.args.get("hash")
+    if tak_mode():
+        from raven.tak import datapackages as tak_packages
+
+        if not file_hash:
+            return _error("Please provide a file hash", 400)
+        return tak_packages.api_delete(bleach.clean(file_hash))
     data_package = _find(file_hash) if file_hash else None
     if data_package is None:
         missing = "Please provide a file hash" if not file_hash else gettext("Invalid/unknown hash")
@@ -145,11 +169,16 @@ def delete_data_package():
 
 @data_package_api.route("/api/data_packages/download", methods=["GET"])
 @auth_required()
+@handle_tak_errors
 def download_data_package():
     file_hash = request.args.get("hash")
     if not file_hash:
         return _error(gettext("Please provide a data package hash"), 400)
     file_hash = bleach.clean(file_hash)
+    if tak_mode():
+        from raven.tak import datapackages as tak_packages
+
+        return tak_packages.api_download(file_hash)
     data_package = _find(file_hash)
     if data_package is None:
         return _error(gettext("Data package with hash '%(hash)s' not found", hash=file_hash), 404)
@@ -180,9 +209,14 @@ def download_data_package():
 
 @data_package_api.route("/api/data_packages/groups", methods=["PATCH"])
 @auth_required()
+@handle_tak_errors
 def edit_data_package_groups():
     if not _is_admin():
         return _admin_required()
+    if tak_mode():
+        from raven.tak import datapackages as tak_packages
+
+        return tak_packages.api_unsupported("the groups of data packages")
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
         data = {}

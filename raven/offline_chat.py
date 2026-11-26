@@ -315,10 +315,13 @@ def _entitled(session, message, user_id, cache):
     return True
 
 
-def deliver_pending(session, uid, send, now=None, user_id=None):
+def deliver_pending(session, uid, send, now=None, user_id=None, addressed_only=False):
     """Sends the pending messages for uid with send(bytes), oldest first, stamping each one
     delivered as soon as it has been written. Stops at the first failed write; the rest stay
     queued for the next connection. Returns the number delivered.
+
+    addressed_only: only messages addressed to the device by <dest> (TAK Server mode, where
+    TAK's groups, not Raven's, decide who reads team chat); team chat rows stay queued.
 
     user_id is the user the connection is authenticated as (None for an unauthenticated one);
     messages it isn't entitled to are left queued. Messages created before the device's
@@ -343,6 +346,8 @@ def deliver_pending(session, uid, send, now=None, user_id=None):
     delivered = 0
     cache = {}
     for message in pending_messages(session, uid, now):
+        if addressed_only and message.read_groups is not None:
+            continue
         if not _entitled(session, message, user_id, cache):
             continue
         send(refresh_stale(message.xml).encode())

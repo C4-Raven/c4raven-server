@@ -202,6 +202,40 @@ class DefaultConfig:
     RAVEN_ADSB_API_KEY = None
     RAVEN_ADSB_GROUP = "ADS-B"
 
+    # ------------------------------------------------------------------ TAK Server mode
+    # On: Raven runs on top of an existing TAK.gov TAK Server (same box). TAK Server stays the
+    # source of truth for EUD users, groups, certificates, missions, data packages and policy;
+    # Raven reads and writes them through TAK's own REST API (mutual TLS on 8443) and does not run
+    # its own CoT listeners (eud_handler). See docs/tak-server-mode.md.
+    RAVEN_TAK_SERVER_MODE = _env_bool("RAVEN_TAK_SERVER_MODE", "False")
+    RAVEN_TAK_HOME = os.getenv("RAVEN_TAK_HOME", "/opt/tak")
+    RAVEN_TAK_API_URL = os.getenv("RAVEN_TAK_API_URL", "https://127.0.0.1:8443")
+    # The admin client certificate Raven presents to TAK (PEM pair, readable by the raven user)
+    RAVEN_TAK_ADMIN_CERT = os.getenv("RAVEN_TAK_ADMIN_CERT", os.path.join(_DATA_FOLDER, "tak", "raven-admin.pem"))
+    RAVEN_TAK_ADMIN_KEY = os.getenv("RAVEN_TAK_ADMIN_KEY", os.path.join(_DATA_FOLDER, "tak", "raven-admin.key"))
+    # TAK's CA, to verify its 8443/8446/8089 server certificate
+    RAVEN_TAK_CA_CERT = os.getenv("RAVEN_TAK_CA_CERT", os.path.join(_DATA_FOLDER, "tak", "tak-ca.pem"))
+    RAVEN_TAK_API_TIMEOUT = _env_int("RAVEN_TAK_API_TIMEOUT", 20)
+    # Where EUDs reach TAK (used in QR codes / connection packages); empty = RAVEN_DOMAIN or the server IP
+    RAVEN_TAK_PUBLIC_HOST = os.getenv("RAVEN_TAK_PUBLIC_HOST", "")
+    RAVEN_TAK_STREAMING_PORT = _env_int("RAVEN_TAK_STREAMING_PORT", 8089)
+    RAVEN_TAK_ENROLLMENT_PORT = _env_int("RAVEN_TAK_ENROLLMENT_PORT", 8446)
+    # Raven's CoT bridge (raven.tak.feed) connects to TAK here as a client
+    RAVEN_TAK_FEED_HOST = os.getenv("RAVEN_TAK_FEED_HOST", "127.0.0.1")
+    RAVEN_TAK_FEED_PORT = _env_int("RAVEN_TAK_FEED_PORT", 8089)
+    # How often the feed reads TAK's connected clients (/Marti/api/subscriptions/all) and pings TAK
+    RAVEN_TAK_FEED_POLL_SECONDS = _env_int("RAVEN_TAK_FEED_POLL_SECONDS", 15)
+    RAVEN_TAK_FEED_PING_SECONDS = _env_int("RAVEN_TAK_FEED_PING_SECONDS", 30)
+    # TAK groups (comma separated) that also receive what Raven routes to __ANON__ (federated and
+    # Meshtastic traffic with no group); Raven's own web map items go to every connected client
+    RAVEN_TAK_FEED_ANON_GROUPS = os.getenv("RAVEN_TAK_FEED_ANON_GROUPS", "")
+    # Web login with an existing TAK file/LDAP account (checked against TAK's 8446 basic auth)
+    RAVEN_TAK_LOGIN_ENABLE = _env_bool("RAVEN_TAK_LOGIN_ENABLE", "True")
+    # Empty: https://<host of RAVEN_TAK_API_URL>:RAVEN_TAK_ENROLLMENT_PORT
+    RAVEN_TAK_LOGIN_URL = os.getenv("RAVEN_TAK_LOGIN_URL", "")
+    # raven-tak-helper's unix socket (runs TAK's makeCert.sh/revokeCert.sh as user tak)
+    RAVEN_TAK_HELPER_SOCKET = os.getenv("RAVEN_TAK_HELPER_SOCKET", "/run/raven-tak-helper/helper.sock")
+
     # ------------------------------------------------------------------ plugins
     RAVEN_ENABLE_PLUGINS = True
     # Empty: no plugin repository

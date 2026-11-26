@@ -25,7 +25,13 @@ class SiteAccessLoginForm(LoginForm):
             self.form_errors.append(gettext("Please complete the human verification challenge"))
             return False
 
-        if not super().validate(**kwargs):
+        # TAK Server mode: a TAK account signs in with its TAK password
+        from raven.tak import login as tak_login
+
+        checked = tak_login.validate_form(self)
+        if checked is None:
+            checked = super().validate(**kwargs)
+        if not checked:
             return False
 
         if not self.user.site_access:

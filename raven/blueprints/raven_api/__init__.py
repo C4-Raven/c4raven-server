@@ -22,6 +22,8 @@ from raven.blueprints.raven_api.retention_api import retention_api_blueprint
 from raven.blueprints.raven_api.scheduler_api import scheduler_api_blueprint
 from raven.blueprints.raven_api.security_audit_api import security_audit_api_blueprint
 from raven.blueprints.raven_api.supporting_document_api import supporting_document_api
+from raven.blueprints.raven_api.tak_content_api import tak_content_api
+from raven.blueprints.raven_api.tak_status_api import tak_status_api
 from raven.blueprints.raven_api.token_api import token_api_blueprint
 from raven.blueprints.raven_api.user_api import user_api_blueprint
 from raven.blueprints.raven_api.video_api import video_api_blueprint
@@ -59,3 +61,5 @@ raven_api.register_blueprint(ldap_blueprint)
 raven_api.register_blueprint(tak_gov_link_blueprint)
 raven_api.register_blueprint(language_api)
 raven_api.register_blueprint(retention_api_blueprint)
+raven_api.register_blueprint(tak_content_api)
+raven_api.register_blueprint(tak_status_api)

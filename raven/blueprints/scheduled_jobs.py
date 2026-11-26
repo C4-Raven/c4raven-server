@@ -146,7 +146,10 @@ def reconcile_eud_status():
     """Marks EUDs disconnected when they have sent nothing for 3 minutes (PostgreSQL SQL)."""
     from raven.models.EUD import EUD
 
-    with _job_context():
+    with _job_context() as app:
+        if app.config.get("RAVEN_TAK_SERVER_MODE"):
+            # raven_tak_feed keeps the status in line with TAK's connected clients
+            return
         stale = (
             db.session.execute(
                 select(EUD).where(

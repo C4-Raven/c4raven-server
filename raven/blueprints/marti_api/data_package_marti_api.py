@@ -241,17 +241,8 @@ def _manifest_parameter(parent, name, value):
     SubElement(parent, "Parameter", {"name": name, "value": value})
 
 
-def create_data_package_zip(file) -> str:
-    """Wraps a single non-zip file (a FileStorage or a path) in a new data package. Returns its hash."""
-    if isinstance(file, FileStorage):
-        data = file.read()
-        file.stream.seek(0)
-        original_name = file.filename or ""
-    else:
-        with open(file, "rb") as f:
-            data = f.read()
-        original_name = os.path.basename(file)
-
+def wrap_in_data_package(data: bytes, original_name: str) -> bytes:
+    """The zip of a new data package holding one file, with its manifest."""
     name, extension = os.path.splitext(original_name)
     entry_name = secure_filename(name + extension) or uuid.uuid4().hex
     folder = hashlib.md5(data).hexdigest()
@@ -272,7 +263,22 @@ def create_data_package_zip(file) -> str:
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(zip_entry, data)
         archive.writestr("MANIFEST/manifest.xml", tostring(manifest))
-    zip_bytes = buffer.getvalue()
+    return buffer.getvalue()
+
+
+def create_data_package_zip(file) -> str:
+    """Wraps a single non-zip file (a FileStorage or a path) in a new data package. Returns its hash."""
+    if isinstance(file, FileStorage):
+        data = file.read()
+        file.stream.seek(0)
+        original_name = file.filename or ""
+    else:
+        with open(file, "rb") as f:
+            data = f.read()
+        original_name = os.path.basename(file)
+
+    zip_bytes = wrap_in_data_package(data, original_name)
+    name = os.path.splitext(original_name)[0]
 
     file_hash = hashlib.sha256(zip_bytes).hexdigest()
     if _check_existing(file_hash, None):

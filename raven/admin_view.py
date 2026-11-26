@@ -42,6 +42,8 @@ ADMIN_AREAS = (
     "supporting_documents",
     "plugins",
     "meshtastic",
+    # TAK Server mode: /api/tak/status, /overview, /federation
+    "tak_server",
 )
 
 REDACTED_IP = "hidden"

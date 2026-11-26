@@ -68,6 +68,12 @@ def sync_ready_with_mediamtx() -> None:
 @auth_required()
 def get_video_streams():
     sync_ready_with_mediamtx()
+    from raven.tak import tak_mode
+
+    if tak_mode():
+        from raven.tak import video as tak_video
+
+        return tak_video.api_list()
     query = db.session.query(VideoStream)
     for field in ("username", "protocol", "path", "uid"):
         query = search(query, VideoStream, field)

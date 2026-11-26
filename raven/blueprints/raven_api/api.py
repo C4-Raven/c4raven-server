@@ -49,6 +49,7 @@ from raven.models.Icon import Icon
 from raven.models.Marker import Marker
 from raven.models.Point import Point
 from raven.models.RBLine import RBLine
+from raven.tak import tak_mode
 
 api_blueprint = Blueprint("api_blueprint", __name__)
 
@@ -407,6 +408,10 @@ def _issue_certificate_package():
 @auth_required()
 def certificate():
     if request.method == "POST":
+        if tak_mode():
+            from raven.tak import certs as tak_certs
+
+            return tak_certs.issue_certificate_package()
         try:
             return _issue_certificate_package()
         except BaseException as e:
@@ -514,7 +519,12 @@ def get_euds():
     if request.args.get("username"):
         query = query.join(User, User.id == EUD.user_id)
         query = search(query, User, "username")
-    return paginate(query, EUD)
+    response = paginate(query, EUD)
+    if tak_mode() and not isinstance(response, tuple):
+        from raven.tak import euds as tak_euds
+
+        return jsonify(tak_euds.annotate(response.get_json()))
+    return response
 
 
 @api_blueprint.route("/api/icon", methods=["GET"])
@@ -533,12 +543,20 @@ def get_icon():
 @auth_required()
 def features():
     """The optional parts of the web UI this server has turned on."""
-    return jsonify(
-        {
-            "map": bool(app.config.get("RAVEN_MAP_ENABLE", True)),
-            "meshtastic": bool(app.config.get("RAVEN_ENABLE_MESHTASTIC", False)),
+    body = {
+        "map": bool(app.config.get("RAVEN_MAP_ENABLE", True)),
+        "meshtastic": bool(app.config.get("RAVEN_ENABLE_MESHTASTIC", False)),
+        "takServer": tak_mode(),
+    }
+    if body["takServer"]:
+        from raven.tak.capabilities import capabilities, tak_version
+
+        body["tak"] = {
+            "login": bool(app.config.get("RAVEN_TAK_LOGIN_ENABLE", True)),
+            "capabilities": capabilities(app),
+            "version": tak_version(app),
         }
-    )
+    return jsonify(body)
 
 
 @api_blueprint.route("/api/map_state", methods=["GET"])

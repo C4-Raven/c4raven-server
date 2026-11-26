@@ -266,6 +266,12 @@ def _extras_for_phase(phase: str):
 @auth_required()
 @roles_accepted("administrator")
 def import_device_profile():
+    from raven.tak import tak_mode
+
+    if tak_mode():
+        from raven.tak.responses import tak_conflict
+
+        return tak_conflict("Create TAK Server device profiles from the profile form or in TAK Server")
     if request.content_length and request.content_length > MAX_UPLOAD_BYTES + 64 * 1024:
         return jsonify({"success": False, "error": "File is too large (max 5 MB)"}), 413
     upload = request.files.get("file")
@@ -291,6 +297,13 @@ def import_device_profile():
 @auth_required()
 @roles_accepted("administrator")
 def export_device_profile(profile_id):
+    from raven.tak import tak_mode
+
+    if tak_mode():
+        from raven.tak import profiles as tak_profiles
+        from raven.tak.responses import handle_tak_errors
+
+        return handle_tak_errors(tak_profiles.api_export)(profile_id)
     profile = db.session.get(DeviceProfileSet, profile_id)
     if not profile:
         return jsonify({"success": False, "error": "Profile not found"}), 404
@@ -308,6 +321,12 @@ def export_device_profile(profile_id):
 @auth_required()
 @admin_view("device_profiles")
 def preview_device_profile():
+    from raven.tak import tak_mode
+
+    if tak_mode():
+        from raven.tak.responses import tak_conflict
+
+        return tak_conflict("TAK Server decides which device profiles a device gets")
     phase = request.args.get("phase", "enrollment")
     if phase not in ("enrollment", "connection", "tool"):
         return (

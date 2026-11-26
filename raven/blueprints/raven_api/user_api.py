@@ -44,6 +44,8 @@ from raven.models.Group import Group
 from raven.models.GroupUser import GroupUser
 from raven.models.UserFilter import UserFilter
 from raven.models.UserFilterMember import UserFilterMember
+from raven.tak import tak_mode
+from raven.tak import users as tak_users
 
 user_api_blueprint = Blueprint("user_api_blueprint", __name__)
 
@@ -153,6 +155,11 @@ def _audit(category, action, username, **kwargs):
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def create_user():
+    if tak_mode():
+        tak = tak_users.create_user()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to create users"))
     if refused:
         return refused
@@ -211,6 +218,11 @@ def create_user():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def delete_user():
+    if tak_mode():
+        tak = tak_users.delete_user()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to delete users"))
     if refused:
         return refused
@@ -260,6 +272,11 @@ def delete_user():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def admin_reset_password():
+    if tak_mode():
+        tak = tak_users.reset_password()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to reset passwords"))
     if refused:
         return refused
@@ -294,6 +311,11 @@ def admin_reset_password():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def force_password_reset():
+    if tak_mode():
+        tak = tak_users.force_password_reset()
+        if tak is not None:
+            return tak
+
     username = _clean(_json().get("username") or "")
     if not username:
         return _error(gettext("Please specify a username"), 400)
@@ -319,6 +341,11 @@ def force_password_reset():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def issue_temp_password():
+    if tak_mode():
+        tak = tak_users.issue_temp_password()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to reset passwords"))
     if refused:
         return refused
@@ -396,6 +423,11 @@ def _kick_cert_sessions(user):
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def deactivate_user():
+    if tak_mode():
+        tak = tak_users.deactivate_user()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to deactivate users"))
     if refused:
         return refused
@@ -428,6 +460,11 @@ def deactivate_user():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def activate_user():
+    if tak_mode():
+        tak = tak_users.activate_user()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to activate users"))
     if refused:
         return refused
@@ -451,6 +488,11 @@ def activate_user():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def grant_site_access():
+    if tak_mode():
+        tak = tak_users.prepare_web_row()
+        if tak is not None:
+            return tak
+
     username = _clean(_json().get("username") or "")
     if not username:
         return _error(gettext("Please specify the username to grant access to"), 400)
@@ -468,6 +510,11 @@ def grant_site_access():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def revoke_site_access():
+    if tak_mode():
+        tak = tak_users.prepare_web_row()
+        if tak is not None:
+            return tak
+
     username = _clean(_json().get("username") or "")
     if not username:
         return _error(gettext("Please specify the username to revoke access from"), 400)
@@ -493,6 +540,11 @@ def revoke_site_access():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def set_user_role():
+    if tak_mode():
+        tak = tak_users.prepare_web_row()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to assign roles"))
     if refused:
         return refused
@@ -541,6 +593,11 @@ def set_user_role():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def set_admin_view_areas():
+    if tak_mode():
+        tak = tak_users.prepare_web_row()
+        if tak is not None:
+            return tak
+
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         body = {}
@@ -750,6 +807,11 @@ def _in_filter(query, user_model):
 @user_api_blueprint.route("/api/users", methods=["GET"])
 @admin_view("users")
 def get_users():
+    if tak_mode():
+        tak = tak_users.get_users()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to manage users"))
     if refused:
         return refused
@@ -774,6 +836,11 @@ def get_users():
 @user_api_blueprint.route("/api/users/all", methods=["GET"])
 @admin_view("users", "groups", "device_profiles")
 def get_all_users():
+    if tak_mode():
+        tak = tak_users.get_all_users()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to manage users"))
     if refused:
         return refused
@@ -787,6 +854,11 @@ def get_all_users():
 @user_api_blueprint.route("/api/users/groups", methods=["GET"])
 @admin_view("users")
 def get_user_groups():
+    if tak_mode():
+        tak = tak_users.get_user_groups()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to manage groups"))
     if refused:
         return refused
@@ -816,6 +888,11 @@ def get_user_groups():
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def add_user_to_groups():
+    if tak_mode():
+        tak = tak_users.add_user_to_groups()
+        if tak is not None:
+            return tak
+
     refused = _ldap_guard(gettext("LDAP is enabled, please use your LDAP server to add users to groups"))
     if refused:
         return refused

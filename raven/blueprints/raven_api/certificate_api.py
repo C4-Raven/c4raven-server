@@ -34,6 +34,8 @@ from raven.certificate_authority import CertificateAuthority
 from raven.extensions import db, logger
 from raven.models.Certificate import Certificate
 from raven.models.EnrollmentBlock import EnrollmentBlock
+from raven.tak import certs as tak_certs
+from raven.tak import tak_mode
 
 certificate_api_blueprint = Blueprint("certificate_api_blueprint", __name__)
 
@@ -378,6 +380,8 @@ def _failure(e, what):
 @certificate_api_blueprint.route("/api/certificates", methods=["GET"])
 @admin_view("users")
 def list_certificates():
+    if tak_mode():
+        return tak_certs.list_certificates()
     query = db.session.query(Certificate)
     username = (request.args.get("username") or "").strip()
     if username:
@@ -417,6 +421,8 @@ def list_certificates():
 @certificate_api_blueprint.route("/api/certificates/<int:cert_id>/revoke", methods=["POST"])
 @roles_accepted("administrator")
 def revoke_certificate(cert_id):
+    if tak_mode():
+        return tak_certs.revoke_certificate(cert_id)
     reason, note, error = _reason_and_note()
     if error:
         return error
@@ -466,6 +472,8 @@ def revoke_certificate(cert_id):
 def revoke_certificate_by_serial():
     """Revoke by serial number, including a cert Raven has no row for (an old one whose serial
     the admin read off the device)."""
+    if tak_mode():
+        return tak_certs.revoke_certificate_by_serial()
     reason, note, error = _reason_and_note()
     if error:
         return error
@@ -533,6 +541,8 @@ def revoke_certificate_by_serial():
 @certificate_api_blueprint.route("/api/certificates/revoke_user", methods=["POST"])
 @roles_accepted("administrator")
 def revoke_all_user_certificates():
+    if tak_mode():
+        return tak_certs.revoke_all_user_certificates()
     reason, note, error = _reason_and_note()
     if error:
         return error
@@ -562,6 +572,8 @@ def revoke_all_user_certificates():
 @certificate_api_blueprint.route("/api/certificates/enrollment_blocks", methods=["GET"])
 @admin_view("users")
 def list_enrollment_blocks():
+    if tak_mode():
+        return tak_certs.enrollment_blocks()
     query = db.session.query(EnrollmentBlock)
     username = (request.args.get("username") or "").strip()
     if username:
@@ -574,6 +586,8 @@ def list_enrollment_blocks():
 @roles_accepted("administrator")
 def allow_enrollment():
     """Lift the block on a device (EUD uid) enrolling again after its cert was revoked."""
+    if tak_mode():
+        return tak_certs.enrollment_blocks()
     body = request.get_json(silent=True) or {}
     uid = (body.get("eud_uid") or "").strip()
     block = db.session.get(EnrollmentBlock, uid) if uid else None

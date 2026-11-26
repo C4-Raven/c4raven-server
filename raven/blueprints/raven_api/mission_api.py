@@ -37,6 +37,8 @@ from raven.models.MissionLayer import MissionLayer
 from raven.models.MissionLogEntry import MissionLogEntry
 from raven.models.MissionRole import MissionRole
 from raven.models.MissionUID import MissionUID
+from raven.tak import tak_mode
+from raven.tak.responses import handle_tak_errors
 
 data_sync_api = Blueprint("data_sync_api", __name__)
 
@@ -120,7 +122,12 @@ def _parse_group_ids(value):
 
 @data_sync_api.route("/api/missions", methods=["GET"])
 @auth_required()
+@handle_tak_errors
 def get_missions():
+    if tak_mode():
+        from raven.tak import missions as tak_missions
+
+        return tak_missions.api_list()
     query = db.session.query(Mission)
     for field in ("name", "guid", "tool"):
         query = search(query, Mission, field)
@@ -158,10 +165,15 @@ def get_missions():
 
 @data_sync_api.route("/api/missions", methods=["PUT", "POST"])
 @auth_required()
+@handle_tak_errors
 def create_edit_mission():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         data = {}
+    if tak_mode():
+        from raven.tak import missions as tak_missions
+
+        return tak_missions.api_create_edit(data)
     if not data.get("name") or not data.get("creator_uid"):
         return _error("Please provide a mission name and creator UID", 400)
     name = bleach.clean(str(data["name"]))
@@ -312,6 +324,7 @@ def _edit_mission(mission, data, group_ids):
 
 @data_sync_api.route("/api/missions", methods=["DELETE"])
 @roles_required("administrator")
+@handle_tak_errors
 def delete_mission():
     from raven.blueprints.marti_api.mission_marti_api import generate_mission_delete_cot
 
@@ -319,6 +332,10 @@ def delete_mission():
     if not name:
         return _error(gettext("Please specify a mission name"), 404)
     name = bleach.clean(name)
+    if tak_mode():
+        from raven.tak import missions as tak_missions
+
+        return tak_missions.api_delete(name)
     mission = db.session.execute(select(Mission).filter_by(name=name)).scalars().first()
     if mission is None:
         return _error(gettext("Mission %(mission_name)s not found", mission_name=name), 404)
@@ -367,6 +384,7 @@ def delete_mission():
 
 @data_sync_api.route("/api/missions/invite", methods=["POST"])
 @auth_required()
+@handle_tak_errors
 def invite_eud():
     from raven.blueprints.marti_api.mission_marti_api import _create_invitation
 
@@ -375,6 +393,10 @@ def invite_eud():
         return _error("Please provide a mission_name and uid", 400)
     mission_name = bleach.clean(str(data["mission_name"]))
     uid = bleach.clean(str(data["uid"]))
+    if tak_mode():
+        from raven.tak import missions as tak_missions
+
+        return tak_missions.api_invite(mission_name, uid)
     mission = db.session.execute(select(Mission).filter_by(name=mission_name)).scalars().first()
     if mission is None:
         return _error(gettext("Mission not found: %(mission_name)s", mission_name=mission_name), 404)

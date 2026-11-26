@@ -112,10 +112,31 @@ def _start_flusher(transport, gauges_fn):
     return flusher
 
 
+def _idle(transport):
+    flusher = _start_flusher(transport, lambda: {("raven_eud_connections", f'transport="{transport}"'): 0})
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        logger.info("Shutting down server")
+    finally:
+        flusher.stop()
+
+
 def main():
     options = _parser().parse_args()
     if options.ssl and options.udp:
         logger.error("Cannot use --ssl and --udp at the same time")
+        return
+
+    transport = "ssl" if options.ssl else "udp" if options.udp else "tcp"
+    if app.config.get("RAVEN_TAK_SERVER_MODE"):
+        # TAK Server owns the streaming ports; raven_tak_feed links Raven to it
+        logger.warning(
+            "TAK Server mode is on: eud_handler opens no port (TAK Server serves devices, "
+            "raven_tak_feed carries Raven's CoT). Disable this unit."
+        )
+        _idle(transport)
         return
 
     if not options.ssl and not options.udp and not plaintext_tcp_enabled(app.config):
@@ -125,14 +146,7 @@ def main():
             f"(RAVEN_SSL_STREAMING_PORT {app.config.get('RAVEN_SSL_STREAMING_PORT')})."
         )
         # Never exit: raven.service requires this unit
-        flusher = _start_flusher("tcp", lambda: {("raven_eud_connections", 'transport="tcp"'): 0})
-        try:
-            while True:
-                time.sleep(3600)
-        except KeyboardInterrupt:
-            logger.info("Shutting down server")
-        finally:
-            flusher.stop()
+        _idle("tcp")
         return
 
     with app.app_context():

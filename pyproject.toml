@@ -94,6 +94,7 @@ build-backend = "poetry_dynamic_versioning.backend"
 [tool.poetry.scripts]
 raven = "raven.app:start"
 eud_handler = "raven.eud_handler.eud_handler:main"
+raven_tak_feed = "raven.tak.feed:main"
 cot_parser = "raven.cot_parser.cot_parser:main"
 fedhub_bridge = "raven.controllers.federation_hub_daemon:main"
 
