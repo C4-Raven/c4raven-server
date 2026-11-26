@@ -14,6 +14,14 @@ from raven.certificate_authority import CertificateAuthority
 from raven.defaultconfig import DefaultConfig
 from raven.extensions import logger
 
+
+def _refuse_in_tak_mode():
+    """TAK Server mode has no CA of Raven's own: TAK Server issues every certificate."""
+    if app.config.get("RAVEN_TAK_SERVER_MODE"):
+        logger.error("TAK Server mode: use TAK Server's certs/makeCert.sh; Raven has no CA of its own")
+        sys.exit(1)
+
+
 _X_ARG_HELP = "Additional arguments consumed by custom env.py scripts"
 
 
@@ -28,6 +36,7 @@ def raven_cli(x_arg):
 @with_appcontext
 def create_ca():
     """Create the CA unless one exists, then make sure its CRL is in place (safe to re-run)."""
+    _refuse_in_tak_mode()
     from raven import cert_revocation
 
     authority = CertificateAuthority(logger, app)
@@ -47,6 +56,7 @@ def create_ca():
 @click.argument("cn")
 @with_appcontext
 def issue_certificate(cn):
+    _refuse_in_tak_mode()
     ca = CertificateAuthority(logger, app)
     if not ca.check_if_ca_exists():
         return
@@ -60,6 +70,7 @@ def issue_certificate(cn):
 @raven_cli.command()
 @with_appcontext
 def issue_server_certificate():
+    _refuse_in_tak_mode()
     ca = CertificateAuthority(logger, app)
     if ca.check_if_ca_exists():
         ca.issue_certificate("raven", True)

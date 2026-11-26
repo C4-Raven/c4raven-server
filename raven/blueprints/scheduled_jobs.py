@@ -271,7 +271,10 @@ def delete_old_data():
 def expire_group_memberships():
     from raven import group_policy
 
-    with _job_context():
+    with _job_context() as app:
+        if app.config.get("RAVEN_TAK_SERVER_MODE"):
+            # TAK Server owns the groups
+            return
         try:
             expired = group_policy.expire_memberships()
             if expired:
@@ -310,6 +313,9 @@ def refresh_crl():
     from raven import cert_revocation
 
     with _job_context() as app:
+        if app.config.get("RAVEN_TAK_SERVER_MODE"):
+            # No CA of Raven's own: TAK Server keeps its own CRL
+            return
         folder = app.config["RAVEN_CA_FOLDER"]
         try:
             cert_revocation.ensure_crl(folder, app.config["RAVEN_CA_PASSWORD"], logger)

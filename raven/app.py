@@ -53,6 +53,7 @@ from raven.extensions import (  # noqa: E402
     migrate,
     socketio,
 )
+from raven.tak import tak_mode  # noqa: E402
 
 try:
     from raven.mumble.mumble_ice_app import MumbleIceDaemon
@@ -439,11 +440,15 @@ def init_extensions(app):
             db.session.rollback()
             logger.error(f"Failed to move email-2FA users to an authenticator app: {e}")
 
-    CertificateAuthority(logger, app).create_ca()
-    try:
-        cert_revocation.ensure_crl(config["RAVEN_CA_FOLDER"], config["RAVEN_CA_PASSWORD"], logger)
-    except Exception as e:
-        logger.error(f"Failed to check the CA's CRL: {e}")
+    if tak_mode(app):
+        # TAK Server issues and revokes every device certificate: no CA of Raven's own
+        logger.info("TAK Server mode: Raven's own CA and CoT server are not used")
+    else:
+        CertificateAuthority(logger, app).create_ca()
+        try:
+            cert_revocation.ensure_crl(config["RAVEN_CA_FOLDER"], config["RAVEN_CA_PASSWORD"], logger)
+        except Exception as e:
+            logger.error(f"Failed to check the CA's CRL: {e}")
 
     CORS(
         app,
@@ -544,7 +549,9 @@ def create_app(cli=True):
         init_audit(app)
         init_lockout(app)
 
-        app.register_blueprint(marti_blueprint)
+        # TAK mode: devices use TAK Server's own Marti API, so Raven's is not served
+        if not tak_mode(app):
+            app.register_blueprint(marti_blueprint)
         app.register_blueprint(raven_api)
         app.register_blueprint(raven_socketio_blueprint)
         app.register_blueprint(scheduler_blueprint)
@@ -566,7 +573,8 @@ def create_app(cli=True):
         # The API views translate their messages, which needs Flask-Babel on the app
         babel.init_app(app, locale_selector=get_locale, timezone_selector=get_timezone)
 
-        app.register_blueprint(marti_blueprint)
+        if not tak_mode(app):
+            app.register_blueprint(marti_blueprint)
         app.register_blueprint(raven_api)
         app.after_request(redact_ips_for_viewer)
         app.register_blueprint(raven_socketio_blueprint)

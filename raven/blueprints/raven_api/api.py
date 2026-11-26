@@ -50,6 +50,7 @@ from raven.models.Marker import Marker
 from raven.models.Point import Point
 from raven.models.RBLine import RBLine
 from raven.tak import tak_mode
+from raven.tak.responses import conflict
 
 api_blueprint = Blueprint("api_blueprint", __name__)
 
@@ -664,6 +665,8 @@ def get_truststore():
 @api_blueprint.route("/api/itak_qr_string", methods=["GET"])
 @auth_required()
 def get_settings():
+    if tak_mode():
+        return conflict("Devices enroll with TAK Server in TAK Server mode")
     host = _request_hostname()
     port = app.config.get("RAVEN_SSL_STREAMING_PORT")
     return app.response_class(f"Raven_{host},{host},{port},SSL", status=200, mimetype="text/plain")

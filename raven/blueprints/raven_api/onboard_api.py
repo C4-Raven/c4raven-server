@@ -51,6 +51,8 @@ from sqlalchemy import func
 from raven.audit import record_audit_event
 from raven.extensions import db, logger
 from raven.models.user import User
+from raven.tak import tak_mode
+from raven.tak.responses import conflict
 
 onboard_api_blueprint = Blueprint("onboard_api_blueprint", __name__)
 
@@ -326,6 +328,7 @@ def get_server_addresses():
 def new_vpn_qr_string():
     """
     Generates a QR string that onboards ATAK to this server by IPv4 address (e.g. over a VPN).
+    Not in TAK Server mode: the package it leads to carries Raven's own CA and 8089.
 
     The link token is a stateless, onboarding-only JWT; it doesn't create, rotate or otherwise
     touch the user's enrollment token.
@@ -337,6 +340,8 @@ def new_vpn_qr_string():
 
     :return: {"success": true, "qr_string", "url", "download_url", "host", "username", "expiration"}
     """
+    if tak_mode():
+        return conflict("Devices enroll with TAK Server in TAK Server mode")
     try:
         data = request.get_json(silent=True) or {}
 
@@ -423,6 +428,8 @@ def onboard_package(token):
     valid, unexpired onboarding link token (scope "onboard") for an active user. Any failure is a
     bare 404.
     """
+    if tak_mode():
+        return Response(status=404)
     not_found = ("", 404, {"Cache-Control": "no-store"})
 
     try:

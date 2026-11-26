@@ -24,6 +24,8 @@ from flask_security.utils import verify_password
 from raven.audit import record_audit_event
 from raven.extensions import db, logger
 from raven.login_lockout import is_locked, locked_message, register_failure
+from raven.tak import tak_mode
+from raven.tak.responses import conflict
 
 token_api_blueprint = Blueprint("token_api_blueprint", __name__)
 
@@ -186,6 +188,10 @@ def _describe(token):
 @auth_required()
 def new_atak_qr_string():
     from raven.models.Token import Token
+
+    if tak_mode():
+        # The QR enrolls with Raven's own CA on 8446
+        return conflict("Devices enroll with TAK Server in TAK Server mode")
 
     try:
         body = request.get_json(silent=True) or {}

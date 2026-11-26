@@ -32,6 +32,25 @@ mode the handler calls the TAK adapter instead of Raven's DB. Extra fields may b
 the UI reads is removed. An action TAK can't do answers `409 {"success": false, "error": "...",
 "tak_mode": true}` and is left out of `capabilities` (below) so the UI hides it.
 
+## What TAK mode leaves out
+
+The TAK build is the web UI and Raven's extras only. Raven's own TAK server is not installed or
+served, because TAK Server does it:
+
+- no `eud_handler` units and no listener on 8088/8089 (or any other TAK port);
+- no Raven Marti API: the Marti blueprints are not registered, and the web port answers 404 for
+  `/Marti` (devices use TAK's own 8443);
+- no Raven CA: none is created at start-up, `flask raven create-ca` / `issue-certificate` /
+  `issue-server-certificate` refuse, the CRL refresh job does nothing, and no `raven-crl-reload`
+  units are installed. The web UI and mediamtx use a self-signed certificate
+  (`$RAVEN_DATA_FOLDER/tak/web.pem`, `tak_web_cert` in the setup repo's `lib/tak.sh`); a converted
+  install keeps its old server certificate there;
+- no device enrollment or onboarding: `POST /api/atak_qr_string`, `POST /api/vpn_qr_string` and
+  `GET /api/itak_qr_string` answer 409, `/api/onboard/*` answers 404, and the UI offers only the
+  certificate package (issued by TAK through `raven-tak-helper`);
+- no Raven-mode nginx sites (8443/8446/8080 and the enrollment sites) in the `c4raven-tak` package;
+- Raven's group-membership expiry job does nothing (TAK owns the groups).
+
 ## Services on the box (TAK mode)
 
 | Unit | Runs | Notes |
