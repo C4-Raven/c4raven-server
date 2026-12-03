@@ -46,7 +46,7 @@ Raven is the security-hardened TAK (Team Awareness Kit) server behind
 
 | | |
 | --- | --- |
-| 🔐 **Secure by default** | Mandatory 2FA, built-in certificate authority, login lockout, audit trail |
+| 🔐 **Secure by default** | Two-factor login (authenticator app), built-in certificate authority, login lockout, audit trail |
 | 📱 **Every TAK client** | ATAK, WinTAK, iTAK, TAKAware, TAKX, CloudTAK and PyTAK over TCP, TLS and UDP |
 | 📷 **One-scan onboarding** | QR-code enrollment, even for devices reaching the server by a bare VPN IP |
 | 🗂️ **Group isolation** | Groups decide who sees whom; data packages never leak between groups |
