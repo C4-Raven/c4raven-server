@@ -38,7 +38,7 @@ class MumbleAuthenticator(Murmur.ServerUpdatingAuthenticator):
 
                 from flask_security.utils import verify_password
 
-                if verify_password(pw, user.password):
+                if verify_password(pw, user.password) and not user.is_unchanged_default(pw):
                     return user.id, user.username, None
                 return REJECT, None, None
         except Exception as e:  # noqa: BLE001

@@ -454,3 +454,31 @@ def test_tak_unreachable_login(tak, app):
     tak.fake.route("GET", "/Marti/api/tls/config", lambda r: (502, "down"))
     _, _, r = _login(app, "takadmin", PASSWORD)
     assert r.status_code == 400
+
+
+def test_tak_admin_takes_over_the_switched_off_default_account(tak, app, monkeypatch):
+    """A TAK admin named like Raven's unused default account can sign in; a TAK user or a Raven
+    account an administrator switched off can't."""
+    monkeypatch.setattr("raven.app.FIRST_ADMIN_USERNAMES", ("takadmin", "alice"))
+    from raven.models.user import User
+
+    with app.app_context():
+        ds = app.security.datastore
+        ds.find_or_create_role("administrator")
+        for name in ("takadmin", "alice"):
+            ds.create_user(
+                username=name, password=hash_password("password"), roles=["administrator"],
+                active=False, force_password_change=True,
+            )
+        db.session.commit()
+
+    assert _login(app, "takadmin", "password")[2].status_code == 400  # TAK's password, not the default
+    assert _login(app, "alice", PASSWORD)[2].status_code == 400  # not a TAK admin
+    assert _login(app, "takadmin", PASSWORD)[2].status_code == 200
+    with app.app_context():
+        rows = {u.username: u for u in User.query}
+        assert rows["takadmin"].source == "tak" and rows["takadmin"].password is None
+        assert not rows["alice"].active and rows["alice"].source is None
+        rows["takadmin"].active = False
+        db.session.commit()
+    assert _login(app, "takadmin", PASSWORD)[2].status_code == 400  # switched off by an administrator

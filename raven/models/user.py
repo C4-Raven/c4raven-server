@@ -38,6 +38,10 @@ _RELATED = {
 }
 
 
+# The first administrator's password until its first sign-in on the web page
+DEFAULT_PASSWORD = "password"
+
+
 class User(db.Model, fsqla.FsUserMixin):
     """A Flask-Security user."""
 
@@ -57,6 +61,12 @@ class User(db.Model, fsqla.FsUserMixin):
     # Where the account comes from: NULL = Raven's own, "tak" = a TAK Server account linked on
     # its first web login (TAK Server mode)
     source = db.Column(String(16), nullable=True)
+
+    def is_unchanged_default(self, password) -> bool:
+        """Whether this is the well-known first password, which is only good for changing it on the
+        web page. Passwords an administrator hands out are too long to match, so new users can
+        still enroll a device before their first visit to the web page."""
+        return bool(self.force_password_change) and password == DEFAULT_PASSWORD
 
     video_streams = relationship("VideoStream", back_populates="user")
     euds = relationship("EUD", back_populates="user")

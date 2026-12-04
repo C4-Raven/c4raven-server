@@ -99,6 +99,9 @@ def basic_auth(credentials, consume_token=True, check_token_max=True):
         if not user.active:
             return False
 
+        if user.is_unchanged_default(password):
+            return False
+
         if verify_password(password, user.password):
             g.raven_auth_method = "password"
             return user.username

@@ -849,7 +849,7 @@ def _user_from_password(username, password):
             _video_login_failed(username)
             return None
 
-    if user is None or not user.active:
+    if user is None or not user.active or user.is_unchanged_default(password):
         return None
     return user
 

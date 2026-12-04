@@ -112,7 +112,9 @@ def validate_form(form) -> bool | None:
     if not username or not enabled():
         return None
     row = tak_users.raven_row(username)
-    if row is not None and row.source != tak_users.SOURCE_TAK:
+    # A TAK admin may have the same name as Raven's switched-off default account
+    unused_default = row is not None and tak_users.is_switched_off_default(row)
+    if row is not None and row.source != tak_users.SOURCE_TAK and not unused_default:
         return None
 
     # The field validators (required fields, CSRF), without the Raven password check
@@ -133,6 +135,14 @@ def validate_form(form) -> bool | None:
             form.username.errors.append(get_message("USER_DOES_NOT_EXIST")[0])
         else:
             form.password.errors.append(get_message("INVALID_PASSWORD")[0])
+        return False
+
+    if unused_default and result:
+        row.source, row.password = tak_users.SOURCE_TAK, None
+        row.active, row.force_password_change = True, False
+        logger.info(f"TAK admin {username} took over Raven's unused default account")
+    elif unused_default:
+        form.username.errors.append(get_message("DISABLED_ACCOUNT")[0])
         return False
 
     form.user = sync_row(username, result)

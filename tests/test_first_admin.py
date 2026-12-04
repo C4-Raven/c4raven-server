@@ -1,5 +1,7 @@
 """The first administrator account is "Admin", and its name causes no trouble next to others."""
 
+import base64
+
 import pytest
 import yaml
 from flask_security import hash_password, lookup_identity
@@ -76,3 +78,39 @@ def test_an_old_config_file_keeps_admin_protected(app, saved, expected, tmp_path
     (tmp_path / "config.yml").write_text(yaml.safe_dump(saved))
     assert raven_app._load_config_yml(app)
     assert app.config["RAVEN_PROTECTED_USERNAMES"] == expected
+
+
+def test_the_default_password_is_only_good_for_changing_it(app):
+    from raven.blueprints.marti_api.certificate_enrollment_api import basic_auth
+    from raven.eud_handler.EudHandler import authenticate_eud_credentials
+
+    raven_app._init_force_password_change(app)
+    with app.app_context():
+        app.security.datastore.find_or_create_role("administrator")
+        raven_app.create_first_admin(app.security.datastore)
+        _add(app, "newuser", force_password_change=True)  # password "somebody"
+        db.session.commit()
+
+    client = app.test_client()
+    login = client.post("/api/login", json={"username": "Admin", "password": "password"})
+    assert login.status_code == 200 and login.json["response"]["force_password_change"] is True
+    added = client.post("/api/user/add", json={
+        "username": "backdoor", "password": "a-long-password", "confirm_password": "a-long-password",
+        "roles": ["administrator"],
+    }, headers={"X-CSRFToken": login.json["response"]["csrf_token"]})
+    assert added.status_code == 403
+    with app.app_context():
+        assert "backdoor" not in _usernames()
+
+    def basic(username, password):
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        with app.test_request_context():
+            return basic_auth(f"Basic {token}")
+
+    # No device enrollment or streaming with it either...
+    assert basic("Admin", "password") is False
+    with app.app_context():
+        assert authenticate_eud_credentials(app, "Admin", "password") is None
+        # ...but a user an administrator just added can enroll before their first web sign-in
+        assert authenticate_eud_credentials(app, "newuser", "somebody").username == "newuser"
+    assert basic("newuser", "somebody") == "newuser"

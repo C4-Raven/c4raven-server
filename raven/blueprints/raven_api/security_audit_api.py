@@ -38,7 +38,7 @@ from raven.models.AuditEvent import AuditEvent
 from raven.models.Certificate import Certificate
 from raven.models.EUD import EUD
 from raven.models.Token import Token
-from raven.models.user import User
+from raven.models.user import DEFAULT_PASSWORD, User
 from raven.models.WebAuthn import WebAuthn
 
 security_audit_api_blueprint = Blueprint("security_audit_api_blueprint", __name__)
@@ -55,7 +55,6 @@ STALE_ACCOUNT_DAYS = 90
 CERT_EXPIRY_WARNING_DAYS = 14
 MANY_ADMINS_THRESHOLD = 3
 # Default password create_app() gives the first administrator account
-DEFAULT_PASSWORD = "password"
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 FAILED_AUTH_ACTIONS = FAILED_LOGIN_ACTIONS + ("enroll_failed", "oauth_token_failed")

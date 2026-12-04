@@ -135,7 +135,7 @@ def authenticate_eud_credentials(app, username, password):
         from raven.models.Token import Token
 
         user = app.security.datastore.find_user(username=username)
-        if user is None:
+        if user is None or user.is_unchanged_default(password):
             return None
         if user.password and verify_password(password, user.password):
             return user

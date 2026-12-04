@@ -357,10 +357,27 @@ def _init_force_password_change(app):
         f"Go to {change_url} to set a new one, then log in again."
     )
 
+    allowed = (change_url, logout_url, login_url, tf_url)
+
+    def refusal():
+        user = _authenticated_user()
+        if user is None or not getattr(user, "force_password_change", False):
+            return None
+        return app.response_class(
+            json.dumps({"meta": {"code": 403}, "response": {"errors": [message]}}),
+            status=403,
+            mimetype="application/json",
+        )
+
+    # Before the request runs: refusing only its response would leave its changes in place
+    @app.before_request
+    def require_password_change():
+        return None if request.path in allowed else refusal()
+
     @app.after_request
     def enforce_password_change(response):
         path = request.path
-        if path in (change_url, logout_url, login_url, tf_url):
+        if path in allowed:
             if path in (login_url, tf_url) and response.status_code == 200 and response.is_json:
                 try:
                     user = _authenticated_user()
@@ -377,14 +394,8 @@ def _init_force_password_change(app):
                     pass
             return response
 
-        user = _authenticated_user()
-        if user is not None and getattr(user, "force_password_change", False):
-            return app.response_class(
-                json.dumps({"meta": {"code": 403}, "response": {"errors": [message]}}),
-                status=403,
-                mimetype="application/json",
-            )
-        return response
+        # Again, for a user who was only identified while the request ran
+        return refusal() or response
 
     def clear_flag(sender, user=None, **kwargs):
         if user is not None and getattr(user, "force_password_change", False):
@@ -681,7 +692,7 @@ FIRST_ADMIN_USERNAMES = ("Admin", "administrator", "RavenAdmin")
 def create_first_admin(datastore):
     """Creates the first administrator account. An existing account is never promoted: it keeps its
     name, and the new account takes the next free one. Doesn't commit."""
-    from raven.models.user import User
+    from raven.models.user import DEFAULT_PASSWORD, User
 
     for username in FIRST_ADMIN_USERNAMES:
         taken = select(User.id).where(func.lower(User.username) == username.lower()).limit(1)
@@ -699,7 +710,7 @@ def create_first_admin(datastore):
     )
     datastore.create_user(
         username=username,
-        password=hash_password("password"),
+        password=hash_password(DEFAULT_PASSWORD),
         roles=["administrator"],
         force_password_change=True,
     )
@@ -738,7 +749,9 @@ def main(app):
             .where(Role.name == "administrator")
             .limit(1)
         ).first()
-        if administrator is None:
+        # With TAK sign-in the administrators are TAK's: don't add a default account to a server in use
+        in_use = tak_mode(app) and db.session.execute(select(User.id).limit(1)).first() is not None
+        if administrator is None and not in_use:
             create_first_admin(datastore)
         db.session.commit()
 

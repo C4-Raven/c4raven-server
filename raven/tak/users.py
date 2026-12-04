@@ -179,6 +179,23 @@ def is_raven_account(username) -> bool:
     return row is not None and row.source != SOURCE_TAK
 
 
+def is_switched_off_default(row) -> bool:
+    """Raven's own first account, switched off and never used (seed_admin.py --disable-default)."""
+    from flask_security import verify_password
+
+    from raven.app import FIRST_ADMIN_USERNAMES
+    from raven.models.user import DEFAULT_PASSWORD
+
+    return bool(
+        row.source != SOURCE_TAK
+        and row.username in FIRST_ADMIN_USERNAMES
+        and not row.active
+        and row.force_password_change
+        and row.password
+        and verify_password(DEFAULT_PASSWORD, row.password)
+    )
+
+
 def link_user(username: str, roles=None, site_access: bool = False):
     """The Raven row of a TAK account, created (source "tak", no password) if missing."""
     datastore = app.security.datastore

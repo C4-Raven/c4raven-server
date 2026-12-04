@@ -637,6 +637,8 @@ def rabbitmq_auth(path):
     if password is None:
         # vhost / resource / topic callbacks carry no password
         return _plain("allow")
+    if user.is_unchanged_default(password):
+        return _plain("deny")
     if user.active and user.password and verify_password(password, user.password):
         if user.has_role("administrator"):
             return _plain("allow administrator")
