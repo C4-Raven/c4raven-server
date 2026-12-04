@@ -148,7 +148,9 @@ class DefaultConfig:
         "RAVEN_NODE_ID",
         "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(32)),
     )
-    RAVEN_PROTECTED_USERNAMES = _env_list("RAVEN_PROTECTED_USERNAMES", ["Server", "Admin"])
+    # Accounts other administrators can't modify. (Servers set up before v2.5.24 also have "Admin"
+    # here in their config.yml; on newer ones that is the ordinary first administrator.)
+    RAVEN_PROTECTED_USERNAMES = _env_list("RAVEN_PROTECTED_USERNAMES", ["Server"])
     RAVEN_TURNSTILE_ENABLE = _env_bool("RAVEN_TURNSTILE_ENABLE", "False")
     RAVEN_TURNSTILE_SITE_KEY = os.getenv("RAVEN_TURNSTILE_SITE_KEY", "")
     RAVEN_TURNSTILE_SECRET_KEY = os.getenv("RAVEN_TURNSTILE_SECRET_KEY", "")

@@ -154,16 +154,16 @@ def test_an_old_short_audit_setting_is_raised_to_the_floor(app):
 
 
 def test_bootstrap_administrator_must_change_password(app):
+    from raven.app import create_first_admin
     from raven.extensions import db
     from raven.models.user import User
 
     with app.app_context():
-        admin = db.session.execute(
-            select(User).where(User.username == "administrator")
-        ).scalar_one_or_none()
-        if admin is None:
-            return  # this database was seeded with its own administrator
-        assert admin.force_password_change
+        app.security.datastore.find_or_create_role("administrator")
+        create_first_admin(app.security.datastore)
+        db.session.commit()
+        admin = db.session.execute(select(User).where(User.username == "Admin")).scalar_one()
+        assert admin.force_password_change and admin.has_role("administrator")
 
 
 # --- Streaming TLS cipher policy is one OpenSSL accepts ---

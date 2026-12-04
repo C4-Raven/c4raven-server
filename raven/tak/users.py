@@ -231,6 +231,7 @@ def _tak_item(username, memberships, row):
             "last_login_at": None, "current_login_at": None, "last_login_ip": None,
             "current_login_ip": None, "email": None, "login_count": None, "cert_validity_days": None,
             "admin_view_areas": [], "euds": [], "video_streams": [], "roles": [],
+            "protected": username in (app.config.get("RAVEN_PROTECTED_USERNAMES") or []),
         }  # fmt: skip
     item["groups"] = [{"name": g, "type": "SYSTEM", "directions": sorted(d)} for g, d in sorted(memberships.items())]
     item["group_memberships"] = _group_rows(username, memberships)

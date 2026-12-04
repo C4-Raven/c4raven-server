@@ -1,4 +1,5 @@
 import sqlalchemy.exc
+from flask import current_app
 from flask_security.models import fsqla_v3 as fsqla
 from sqlalchemy import Boolean, Integer, String, Text, false, true
 from sqlalchemy.orm import relationship
@@ -71,6 +72,9 @@ class User(db.Model, fsqla.FsUserMixin):
         """The account as the admin UI shows it. Never put an auth token in here."""
         account = columns(self, _ACCOUNT)
         account["admin_view_areas"] = parse_areas(self.admin_view_areas)
+        # A system account other administrators can't modify
+        protected = current_app.config.get("RAVEN_PROTECTED_USERNAMES") or []
+        account["protected"] = self.username in protected
         for key, (collection, method) in _RELATED.items():
             account[key] = each(getattr(self, collection), method)
         return account

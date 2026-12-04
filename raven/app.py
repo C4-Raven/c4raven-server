@@ -38,7 +38,7 @@ from flask_security import (  # noqa: E402
 from flask_security.models import fsqla_v3 as fsqla  # noqa: E402
 from flask_security.signals import password_changed  # noqa: E402
 from flask_wtf import CSRFProtect  # noqa: E402
-from sqlalchemy import insert, select  # noqa: E402
+from sqlalchemy import func, insert, select  # noqa: E402
 from werkzeug.middleware.proxy_fix import ProxyFix  # noqa: E402
 
 import raven  # noqa: E402
@@ -219,6 +219,18 @@ def setup_logging(app):
 # ------------------------------------------------------------------------------------------ security
 
 
+class UserDatastore(SQLAlchemyUserDatastore):
+    """Sign-in ignores the case of usernames, which is ambiguous when two accounts differ only in
+    case ("Admin" and a TAK Server account "admin"). The exact name then wins."""
+
+    def find_user(self, case_insensitive=False, **kwargs):
+        if case_insensitive:
+            user = super().find_user(**kwargs)
+            if user is not None:
+                return user
+        return super().find_user(case_insensitive=case_insensitive, **kwargs)
+
+
 def _init_security(app):
     from raven.forms.SiteAccessLoginForm import SiteAccessLoginForm
     from raven.models.role import Role
@@ -236,7 +248,7 @@ def _init_security(app):
     except sqlalchemy.exc.InvalidRequestError:
         pass  # already bound in this process
 
-    datastore = SQLAlchemyUserDatastore(db, User, Role, WebAuthn)
+    datastore = UserDatastore(db, User, Role, WebAuthn)
     app.security = Security(
         app,
         datastore,
@@ -517,7 +529,11 @@ def _load_config_yml(app) -> bool:
     if not os.path.exists(path):
         return False
     with open(path) as f:
-        app.config.from_mapping(yaml.safe_load(f) or {})
+        conf = yaml.safe_load(f) or {}
+    if not os.getenv("RAVEN_PROTECTED_USERNAMES"):
+        # A config.yml too old to have this setting relied on the default of its time
+        conf.setdefault("RAVEN_PROTECTED_USERNAMES", ["Server", "Admin"])
+    app.config.from_mapping(conf)
     return True
 
 
@@ -658,6 +674,37 @@ def load_bundled_icons(path=BUNDLED_ICONSETS_PATH) -> int:
     return len(rows)
 
 
+# The first administrator's username; the others are for a server where somebody already has it
+FIRST_ADMIN_USERNAMES = ("Admin", "administrator", "RavenAdmin")
+
+
+def create_first_admin(datastore):
+    """Creates the first administrator account. An existing account is never promoted: it keeps its
+    name, and the new account takes the next free one. Doesn't commit."""
+    from raven.models.user import User
+
+    for username in FIRST_ADMIN_USERNAMES:
+        taken = select(User.id).where(func.lower(User.username) == username.lower()).limit(1)
+        if db.session.execute(taken).first() is None:
+            break
+    else:
+        logger.error(
+            "Nobody has the administrator role, and no account was created: the usernames "
+            f"{', '.join(FIRST_ADMIN_USERNAMES)} are all taken"
+        )
+        return
+    logger.info(
+        f"Creating the administrator account '{username}'. The password is 'password' and must be "
+        "changed at the first sign-in"
+    )
+    datastore.create_user(
+        username=username,
+        password=hash_password("password"),
+        roles=["administrator"],
+        force_password_change=True,
+    )
+
+
 def main(app):
     from raven.models.Icon import Icon
     from raven.models.role import Role
@@ -692,16 +739,7 @@ def main(app):
             .limit(1)
         ).first()
         if administrator is None:
-            logger.info(
-                "Creating administrator account. The password is 'password' and must be changed "
-                "at the first sign-in"
-            )
-            datastore.create_user(
-                username="administrator",
-                password=hash_password("password"),
-                roles=["administrator"],
-                force_password_change=True,
-            )
+            create_first_admin(datastore)
         db.session.commit()
 
     if app.config.get("RAVEN_ENABLE_MESHTASTIC"):

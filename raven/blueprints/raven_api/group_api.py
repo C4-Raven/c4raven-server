@@ -121,7 +121,7 @@ def _is_protected(username) -> bool:
     protected = app.config.get("RAVEN_PROTECTED_USERNAMES") or []
     if isinstance(protected, str):
         protected = [p for p in protected.split(",")]
-    # Exact names: "Admin" (the system account) is protected, an operator's "admin" is not
+    # Exact names: "Server" (the system account) is protected, an operator's "server" is not
     protected = {str(p).strip() for p in protected if str(p).strip()}
     return bool(username) and str(username) in protected
 
