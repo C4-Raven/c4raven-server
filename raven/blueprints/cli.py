@@ -91,6 +91,43 @@ def generate_config(overwrite):
     write_default_config(path)
 
 
+@raven_cli.command("create-admin")
+@with_appcontext
+def create_admin():
+    """Add an administrator account when nobody can sign in as one.
+
+    The way back in for a locked-out server: once a server is in use, it never makes a default
+    administrator by itself. The new account (Admin, or the next free first-administrator name)
+    gets a random password, printed once, which must be changed at the first sign-in. Existing
+    accounts are left alone.
+    """
+    if app.config.get("RAVEN_TAK_SERVER_MODE"):
+        logger.error("TAK Server mode: administrators are TAK Server's; add one with its tools")
+        sys.exit(1)
+    import secrets
+
+    from raven.app import create_first_admin
+    from raven.audit import record_audit_event
+    from raven.extensions import db
+
+    datastore = app.security.datastore
+    datastore.find_or_create_role(name="administrator", permissions={"administrator"})
+    password = secrets.token_urlsafe(18)
+    username = create_first_admin(datastore, password=password)
+    if username is None:
+        db.session.rollback()
+        sys.exit(1)
+    db.session.commit()
+    record_audit_event(
+        "user_admin", "user_created", username=username, actor="command line",
+        details="Administrator added with flask raven create-admin",
+    )
+    click.echo(
+        f"Created the administrator account '{username}' with the password '{password}'. "
+        "It must be changed at the first sign-in."
+    )
+
+
 @click.group(help="Create new translations")
 @click.option("-x", "--x-arg", multiple=True, help=_X_ARG_HELP)
 @with_appcontext

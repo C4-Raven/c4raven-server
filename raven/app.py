@@ -38,7 +38,7 @@ from flask_security import (  # noqa: E402
 from flask_security.models import fsqla_v3 as fsqla  # noqa: E402
 from flask_security.signals import password_changed  # noqa: E402
 from flask_wtf import CSRFProtect  # noqa: E402
-from sqlalchemy import func, insert, select  # noqa: E402
+from sqlalchemy import func, insert, or_, select  # noqa: E402
 from werkzeug.middleware.proxy_fix import ProxyFix  # noqa: E402
 
 import raven  # noqa: E402
@@ -689,9 +689,10 @@ def load_bundled_icons(path=BUNDLED_ICONSETS_PATH) -> int:
 FIRST_ADMIN_USERNAMES = ("Admin", "administrator", "RavenAdmin")
 
 
-def create_first_admin(datastore):
+def create_first_admin(datastore, password=None):
     """Creates the first administrator account. An existing account is never promoted: it keeps its
-    name, and the new account takes the next free one. Doesn't commit."""
+    name, and the new account takes the next free one. Without a password it gets the well-known
+    default one. Returns the username, or None when every name is taken. Doesn't commit."""
     from raven.models.user import DEFAULT_PASSWORD, User
 
     for username in FIRST_ADMIN_USERNAMES:
@@ -700,26 +701,66 @@ def create_first_admin(datastore):
             break
     else:
         logger.error(
-            "Nobody has the administrator role, and no account was created: the usernames "
+            "No administrator account was created: the usernames "
             f"{', '.join(FIRST_ADMIN_USERNAMES)} are all taken"
         )
-        return
-    logger.info(
-        f"Creating the administrator account '{username}'. The password is 'password' and must be "
-        "changed at the first sign-in"
-    )
+        return None
+    if password is None:
+        logger.info(
+            f"Creating the administrator account '{username}'. The password is 'password' and must "
+            "be changed at the first sign-in"
+        )
     datastore.create_user(
         username=username,
-        password=hash_password(DEFAULT_PASSWORD),
+        password=hash_password(DEFAULT_PASSWORD if password is None else password),
         roles=["administrator"],
         force_password_change=True,
     )
+    return username
+
+
+def has_users(app) -> bool:
+    """Whether anybody has an account: false only on a new database. The switched-off Federation
+    Hub account the server makes for itself doesn't count (nor does it for seed_admin.py)."""
+    from raven.models.user import User
+
+    query = select(User.id)
+    system = app.config.get("RAVEN_FEDHUB_FEDERATE_USERNAME")
+    if system:
+        query = query.where(or_(User.username != system, User.active.is_(True)))
+    return db.session.execute(query.limit(1)).first() is not None
+
+
+def ensure_first_admin(app):
+    """On a new database, creates the first administrator with the default password. A server
+    already in use never gets one, even when nobody has the administrator role any more: that
+    would be an administrator account anybody knows the password of. `flask raven create-admin`
+    is the way back in. Commits."""
+    from raven.models.role import Role
+    from raven.models.user import User
+
+    roles_users = User.roles.property.secondary
+    administrator = db.session.execute(
+        select(User.id)
+        .join(roles_users, roles_users.c.user_id == User.id)
+        .join(Role, Role.id == roles_users.c.role_id)
+        .where(Role.name == "administrator")
+        .limit(1)
+    ).first()
+    if administrator is None:
+        if not has_users(app):
+            create_first_admin(app.security.datastore)
+        elif not tak_mode(app):
+            # With TAK sign-in the administrators are TAK's
+            logger.warning(
+                "Nobody has the administrator role. No default account is made on a server in "
+                "use: run `flask raven create-admin` on the server to add one"
+            )
+    db.session.commit()
 
 
 def main(app):
     from raven.models.Icon import Icon
-    from raven.models.role import Role
-    from raven.models.user import User
 
     with app.app_context():
         try:
@@ -741,19 +782,7 @@ def main(app):
         datastore.find_or_create_role(name="administrator", permissions={"administrator"})
         datastore.find_or_create_role(name="admin_viewer", permissions={"admin-read"})
 
-        roles_users = User.roles.property.secondary
-        administrator = db.session.execute(
-            select(User.id)
-            .join(roles_users, roles_users.c.user_id == User.id)
-            .join(Role, Role.id == roles_users.c.role_id)
-            .where(Role.name == "administrator")
-            .limit(1)
-        ).first()
-        # With TAK sign-in the administrators are TAK's: don't add a default account to a server in use
-        in_use = tak_mode(app) and db.session.execute(select(User.id).limit(1)).first() is not None
-        if administrator is None and not in_use:
-            create_first_admin(datastore)
-        db.session.commit()
+        ensure_first_admin(app)
 
     if app.config.get("RAVEN_ENABLE_MESHTASTIC"):
         from raven.controllers.meshtastic_controller import MeshtasticController
