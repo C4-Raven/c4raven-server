@@ -276,7 +276,7 @@ class RabbitBroker(threading.Thread):
         self._binds = queue.Queue()
         self._wanted = set()
         self._wanted_lock = threading.Lock()
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self.connected = threading.Event()
 
     def publish(self, exchange, routing_key, body, headers=None):
@@ -295,13 +295,13 @@ class RabbitBroker(threading.Thread):
         self._binds.put(key)
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self):
         import pika
 
         backoff = 1
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             connection = None
             try:
                 c = self.app.config
@@ -319,7 +319,7 @@ class RabbitBroker(threading.Thread):
                 logger.info("RabbitMQ connected, consuming tak_feed")
                 self.connected.set()
                 backoff = 1
-                while not self._stop.is_set():
+                while not self._stop_event.is_set():
                     connection.process_data_events(time_limit=0.2)
                     self._drain(channel, pika)
             except Exception as e:
@@ -333,7 +333,7 @@ class RabbitBroker(threading.Thread):
                         connection.close()
                     except Exception:
                         pass
-            self._stop.wait(backoff)
+            self._stop_event.wait(backoff)
             backoff = min(backoff * 2, BACKOFF_MAX)
 
     def _declare(self, channel):
