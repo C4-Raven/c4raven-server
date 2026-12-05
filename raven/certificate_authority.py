@@ -65,7 +65,7 @@ class CertificateAuthority:
         """The CN ends up in file paths and openssl arguments: allow letters, digits and ._@- only."""
         ok = (
             isinstance(common_name, str)
-            and 1 <= len(common_name) <= 255
+            and 1 <= len(common_name) <= 64  # X.509's limit for a CN
             and common_name[0] not in ".-"
             and ".." not in common_name
             and all(
@@ -196,7 +196,7 @@ class CertificateAuthority:
 
         self._run(
             f"openssl req -new -newkey rsa:3072 -sha256 -keyout {_q(key)} -passout {PASS_ARG}"
-            f" -out {_q(csr)} -subj {_q(subject)} -config {_q(self._path('ca_config.cfg'))}",
+            f" -out {_q(csr)} -subj {_q(subject)} -utf8 -config {_q(self._path('ca_config.cfg'))}",
             "Failed to create csr.",
         )
         with open(csr, "rb") as f:

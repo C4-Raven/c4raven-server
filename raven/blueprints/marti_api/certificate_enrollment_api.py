@@ -10,6 +10,7 @@ import base64
 import datetime
 import json
 import os
+import re
 from urllib.parse import urlparse
 from xml.etree.ElementTree import Element, SubElement, tostring
 
@@ -18,6 +19,7 @@ import sqlalchemy.exc
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+from cryptography.x509.oid import NameOID
 from flask import Blueprint, Response
 from flask import current_app as app
 from flask import g, jsonify, request
@@ -194,6 +196,31 @@ def _normalize_csr(body: str) -> bytes:
     return body.encode()
 
 
+_SUBJECT_OIDS = {
+    "C": NameOID.COUNTRY_NAME,
+    "ST": NameOID.STATE_OR_PROVINCE_NAME,
+    "L": NameOID.LOCALITY_NAME,
+    "O": NameOID.ORGANIZATION_NAME,
+    "OU": NameOID.ORGANIZATIONAL_UNIT_NAME,
+}
+
+
+def _subject_is_only(csr_req, username, configured_subject) -> bool:
+    """True if the request's subject is CN=username plus only attributes of the configured subject."""
+    allowed = set()
+    for part in re.split(r"(?<!\\)/", configured_subject or ""):
+        key, sep, value = part.partition("=")
+        if sep and key in _SUBJECT_OIDS:
+            allowed.add((_SUBJECT_OIDS[key], value.replace("\\", "")))
+    cns = []
+    for attribute in csr_req.subject:
+        if attribute.oid == NameOID.COMMON_NAME:
+            cns.append(attribute.value)
+        elif (attribute.oid, attribute.value) not in allowed:
+            return False
+    return cns == [username]
+
+
 def _strip_pem(pem: str) -> str:
     return pem.replace(_CERT_HEADER, "").replace(_CERT_TRAILER, "")
 
@@ -297,7 +324,14 @@ def sign_csr_v2():
         # holding several, so the one checked here might not be the one signed.
         if body.count("-----BEGIN") > 1:
             return jsonify({"success": False, "error": "Send exactly one certificate request."}), 400
-        csr_req = x509.load_pem_x509_csr(_normalize_csr(body))
+        # Older clients label the block NEW CERTIFICATE REQUEST
+        body = body.replace("-----BEGIN NEW CERTIFICATE REQUEST-----", _CSR_HEADER).replace(
+            "-----END NEW CERTIFICATE REQUEST-----", _CSR_TRAILER
+        )
+        try:
+            csr_req = x509.load_pem_x509_csr(_normalize_csr(body))
+        except ValueError:
+            return jsonify({"success": False, "error": "That is not a certificate request."}), 400
         if not csr_req.is_signature_valid:
             return jsonify({"success": False, "error": "The certificate request's signature is not valid."}), 400
 
@@ -313,8 +347,16 @@ def sign_csr_v2():
             return jsonify({"success": False, "error": problem}), 400
 
         # The cert is always for the authenticated account: the subject is never taken from
-        # the request, whatever it asks for.
+        # the request, whatever it asks for. openssl's -subj only takes ASCII, so for a name
+        # beyond ASCII the request's own subject is used, but only when it is exactly the
+        # signed-in user plus nothing the server's own subject doesn't hold.
         subject = f"{app.config.get('RAVEN_CA_SUBJECT')}/CN={CertificateAuthority.escape_subject_value(username)}"
+        if not username.isascii():
+            if not _subject_is_only(csr_req, username, app.config.get("RAVEN_CA_SUBJECT")):
+                return jsonify(
+                    {"success": False, "error": "The certificate request must name only this account."}
+                ), 400
+            subject = None
 
         user = app.security.datastore.find_user(username=username)
         cert_days = resolve_cert_days(user)
@@ -324,6 +366,9 @@ def sign_csr_v2():
         pem = ca.sign_csr(
             csr_req.public_bytes(serialization.Encoding.PEM), username, False, subject=subject, days=cert_days
         )
+        issued = x509.load_pem_x509_certificate(pem if isinstance(pem, bytes) else pem.encode())
+        if [a.value for a in issued.subject.get_attributes_for_oid(NameOID.COMMON_NAME)] != [username]:
+            raise RuntimeError("The signed certificate does not name the signed-in account; refusing it")
         serial = serial_from_pem(pem)
 
         callsign = _record_certificate(uid, username, user, cert_days, serial)

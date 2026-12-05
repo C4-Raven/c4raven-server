@@ -388,3 +388,90 @@ def test_sign_csr_ignores_requested_subject_fields(app):
     assert not cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME) or [
         a.value for a in cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
     ] != ["admins"]
+
+
+def _make_user(app, username, password):
+    with app.app_context():
+        ds = app.security.datastore
+        from flask_security.utils import hash_password
+
+        if not ds.find_user(username=username):
+            ds.create_user(username=username, password=hash_password(password), active=True, roles=["user"])
+            db.session.commit()
+
+
+def _post_csr(app, username, password, subject_attrs, uid="ANDROID-u8"):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    csr = x509.CertificateSigningRequestBuilder().subject_name(x509.Name(subject_attrs)).sign(key, hashes.SHA256())
+    return app.test_client().post(
+        "/Marti/api/tls/signClient/v2",
+        query_string={"clientUid": uid},
+        data=csr.public_bytes(serialization.Encoding.PEM).decode(),
+        headers={"Authorization": _basic(username, password), "Accept": "application/json"},
+    )
+
+
+def test_sign_csr_keeps_a_non_ascii_name_intact(app):
+    _make_user(app, "ålice", "Unicode-Pass-2026!")
+    r = _post_csr(
+        app,
+        "ålice",
+        "Unicode-Pass-2026!",
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, DefaultConfig.RAVEN_CA_ORGANIZATION),
+            x509.NameAttribute(NameOID.COMMON_NAME, "ålice"),
+        ],
+    )
+    assert r.status_code == 200, r.data
+    assert _cns(_signed_cert(r)) == ["ålice"]
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        [("CN", "admin")],
+        [("CN", "ålice"), ("CN", "admin")],
+        [("O", "Evil"), ("CN", "ålice")],
+        [("OU", "admins"), ("CN", "ålice")],
+    ],
+)
+def test_sign_csr_non_ascii_name_refuses_anything_else(app, attrs):
+    _make_user(app, "ålice", "Unicode-Pass-2026!")
+    oids = {"CN": NameOID.COMMON_NAME, "O": NameOID.ORGANIZATION_NAME, "OU": NameOID.ORGANIZATIONAL_UNIT_NAME}
+    r = _post_csr(app, "ålice", "Unicode-Pass-2026!", [x509.NameAttribute(oids[k], v) for k, v in attrs])
+    assert r.status_code == 400, r.data
+
+
+def test_sign_csr_bad_body_is_400(app):
+    r = app.test_client().post(
+        "/Marti/api/tls/signClient/v2",
+        query_string={"clientUid": "ANDROID-junk"},
+        data="not a request",
+        headers={"Authorization": _basic("alice", "alicepass"), "Accept": "application/json"},
+    )
+    assert r.status_code == 400
+
+
+def test_sign_csr_accepts_new_certificate_request_label(app):
+    pem = _pem(["alice"]).replace("CERTIFICATE REQUEST", "NEW CERTIFICATE REQUEST")
+    r = app.test_client().post(
+        "/Marti/api/tls/signClient/v2",
+        query_string={"clientUid": "ANDROID-new"},
+        data=pem,
+        headers={"Authorization": _basic("alice", "alicepass"), "Accept": "application/json"},
+    )
+    assert r.status_code == 200, r.data
+    assert _cns(_signed_cert(r)) == ["alice"]
+
+
+def test_issue_certificate_keeps_a_non_ascii_name(app):
+    from raven.certificate_authority import CertificateAuthority
+    from raven.extensions import logger
+
+    with app.test_request_context("/"):
+        ca = CertificateAuthority(logger, app)
+        ca.issue_certificate("éva")
+        pem = os.path.join(app.config["RAVEN_CA_FOLDER"], "certs", "éva", "éva.pem")
+        with open(pem, "rb") as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+    assert _cns(cert) == ["éva"]
