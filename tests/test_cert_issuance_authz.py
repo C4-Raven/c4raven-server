@@ -327,3 +327,64 @@ def test_sign_csr_forces_cn_to_authenticated_user(app, csr_cns):
         assert row.common_name == "alice" and row.username == "alice"
         eud = db.session.query(EUD).filter_by(uid="ANDROID-test").one()
         assert eud.user.username == "alice"
+
+
+def _pem(cns):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    attrs = [x509.NameAttribute(NameOID.COMMON_NAME, cn) for cn in cns]
+    csr = x509.CertificateSigningRequestBuilder().subject_name(x509.Name(attrs)).sign(key, hashes.SHA256())
+    return csr.public_bytes(serialization.Encoding.PEM).decode()
+
+
+@pytest.mark.parametrize("prefix", ["x", " ", ""])
+def test_sign_csr_refuses_several_requests(app, prefix):
+    # cryptography and openssl can pick different blocks: a body with two must be refused outright
+    body = prefix + _pem(["alice"]) + _pem(["admin"])
+    r = app.test_client().post(
+        "/Marti/api/tls/signClient/v2",
+        query_string={"clientUid": "ANDROID-two"},
+        data=body,
+        headers={"Authorization": _basic("alice", "alicepass"), "Accept": "application/json"},
+    )
+    assert r.status_code == 400
+    assert not os.path.exists(os.path.join(app.config["RAVEN_CA_FOLDER"], "certs", "admin"))
+
+
+def test_sign_csr_refuses_bad_self_signature(app):
+    pem = _pem(["alice"])
+    der = bytearray(x509.load_pem_x509_csr(pem.encode()).public_bytes(serialization.Encoding.DER))
+    der[-5] ^= 0xFF  # inside the signature
+    import base64
+
+    r = app.test_client().post(
+        "/Marti/api/tls/signClient/v2",
+        query_string={"clientUid": "ANDROID-badsig"},
+        data=base64.b64encode(bytes(der)).decode(),
+        headers={"Authorization": _basic("alice", "alicepass"), "Accept": "application/json"},
+    )
+    assert r.status_code == 400
+
+
+def test_sign_csr_ignores_requested_subject_fields(app):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    attrs = [
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Evil"),
+        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "admins"),
+        x509.NameAttribute(NameOID.COMMON_NAME, "alice"),
+    ]
+    csr = x509.CertificateSigningRequestBuilder().subject_name(x509.Name(attrs)).sign(key, hashes.SHA256())
+    r = app.test_client().post(
+        "/Marti/api/tls/signClient/v2",
+        query_string={"clientUid": "ANDROID-subj"},
+        data=csr.public_bytes(serialization.Encoding.PEM).decode(),
+        headers={"Authorization": _basic("alice", "alicepass"), "Accept": "application/json"},
+    )
+    assert r.status_code == 200, r.data
+    cert = _signed_cert(r)
+    assert _cns(cert) == ["alice"]
+    assert [a.value for a in cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)] == [
+        DefaultConfig.RAVEN_CA_ORGANIZATION
+    ]
+    assert not cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME) or [
+        a.value for a in cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+    ] != ["admins"]
