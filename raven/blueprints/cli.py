@@ -94,7 +94,7 @@ def generate_config(overwrite):
 @raven_cli.command("create-admin")
 @with_appcontext
 def create_admin():
-    """Add an administrator account when nobody can sign in as one.
+    """Add a new administrator account, for when nobody can sign in as one.
 
     The way back in for a locked-out server: once a server is in use, it never makes a default
     administrator by itself. The new account (Admin, or the next free first-administrator name)
