@@ -15,12 +15,12 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 import bleach
 import sqlalchemy.exc
+from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from cryptography.x509.oid import NameOID
 from flask import Blueprint, Response
 from flask import current_app as app
 from flask import g, jsonify, request
-from OpenSSL import crypto
 from sqlalchemy import select
 
 from raven.audit import record_audit_event
@@ -119,9 +119,11 @@ def basic_auth(credentials, consume_token=True, check_token_max=True):
 
 
 def csr_key_problem(csr_req):
-    """Why the CSR's public key is too weak to sign, or None when it's fine."""
+    """Why the CSR's public key is too weak to sign, or None when it's fine.
+
+    csr_req is a cryptography x509.CertificateSigningRequest."""
     try:
-        key = csr_req.get_pubkey().to_cryptography_key()
+        key = csr_req.public_key()
     except BaseException as e:
         return f"unreadable public key ({e})"
 
@@ -197,7 +199,7 @@ def _strip_pem(pem: str) -> str:
 
 
 def _subject_common_names(csr_req) -> list[str]:
-    subject = csr_req.to_cryptography().subject
+    subject = csr_req.subject
     return [attribute.value for attribute in subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
 
 
@@ -296,7 +298,7 @@ def sign_csr_v2():
 
     try:
         csr_bytes = _normalize_csr(request.get_data(as_text=True))
-        csr_req = crypto.load_certificate_request(crypto.FILETYPE_PEM, csr_bytes)
+        csr_req = x509.load_pem_x509_csr(csr_bytes)
 
         problem = csr_key_problem(csr_req)
         if problem:

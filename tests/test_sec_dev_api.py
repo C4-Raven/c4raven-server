@@ -15,7 +15,6 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
-from OpenSSL import crypto
 
 from raven.extensions import db
 
@@ -26,9 +25,7 @@ def _csr(key):
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "alice")]))
         .sign(key, hashes.SHA256())
     )
-    return crypto.load_certificate_request(
-        crypto.FILETYPE_PEM, req.public_bytes(serialization.Encoding.PEM)
-    )
+    return x509.load_pem_x509_csr(req.public_bytes(serialization.Encoding.PEM))
 
 
 # ---------------------------------------------------------------- CSR key size
