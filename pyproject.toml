@@ -76,7 +76,7 @@ pillow = "^13.0.0"
 filelock = "^4.2.1"
 
 [tool.poetry.group.dev.dependencies]
-isort = "^7.0.0"
+isort = "^9.0.2"
 black = "^26.0.0"
 flake8 = "^7.3.0"
 flake8-pyproject = "^1.2.4"
