@@ -66,7 +66,7 @@ def admin(tmp_path):
         # What the bridge creates for a federated device: inactive, no role.
         fed = ds.create_user(username="fed-BLUE FIRE", password=hash_password("x"), active=False)
         db.session.commit()
-        db.session.add(EUD(uid="local-1", callsign="ALICE", user_id=alice.id))
+        db.session.add(EUD(uid="local-1", callsign="ALICE", user_id=alice.id, last_status="Connected"))
         db.session.add(EUD(uid="S-1-5-21-0000-1001", callsign="BLUE FIRE", federated_from=PEER, user_id=fed.id))
         db.session.commit()
         uniquifier = ds.find_user(username="admin").fs_uniquifier
@@ -111,3 +111,19 @@ def test_groups_member_picker_keeps_them(admin):
     # /api/users/all feeds the Groups page's "add member" list, which is the
     # one place an administrator has to be able to reach a federated account.
     assert usernames(admin.get("/api/users/all")) == ["admin", "alice", "fed-BLUE FIRE"]
+
+
+def by_name(r):
+    return {u["username"]: u for u in r.json["results"]}
+
+
+def test_users_carry_online_and_federated_from(admin):
+    """The Users page's green dot and "Federated from" badge."""
+    users = by_name(admin.get("/api/users", query_string={"include_federated": "true"}))
+    assert users["alice"]["online"] is True
+    assert users["alice"]["federated_from"] is None
+    assert users["admin"]["online"] is False  # no devices
+    fed = users["fed-BLUE FIRE"]
+    assert fed["online"] is False
+    assert fed["federated_from"] == PEER
+    assert "federated_from_name" in fed

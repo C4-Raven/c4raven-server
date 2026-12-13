@@ -87,7 +87,19 @@ class User(db.Model, fsqla.FsUserMixin):
         account["protected"] = self.username in protected
         for key, (collection, method) in _RELATED.items():
             account[key] = each(getattr(self, collection), method)
+        account.update(self._presence())
         return account
+
+    def _presence(self):
+        """For the Users page: whether any of the account's devices is connected now, and the
+        Federation Hub partner its devices came from (federated accounts only)."""
+        euds = list(self.euds or [])
+        federated = next((e for e in euds if e.federated_from), None)
+        return {
+            "online": any(e.last_status == "Connected" for e in euds),
+            "federated_from": federated.federated_from if federated else None,
+            "federated_from_name": federated.federated_from_name() if federated else None,
+        }
 
     def to_json(self):
         return self.serialize()
