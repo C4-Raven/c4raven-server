@@ -14,6 +14,7 @@ device's stored euds.last_ip and the TAK ping goes to the live connection holdin
 Nothing in a request names an address or a routing key.
 """
 
+import importlib
 import ipaddress
 import re
 from datetime import UTC, datetime, timedelta
@@ -704,7 +705,9 @@ def _partner_names():
         from raven.fedhub_settings import hub_api_configured
 
         if hub_api_configured(app.config):
-            from raven.blueprints.raven_api import federation_hub_api as fh
+            # Import the module itself: the package re-exports a Blueprint
+            # under the same name, which has none of these helpers.
+            fh = importlib.import_module("raven.blueprints.raven_api.federation_hub_api")
 
             client = fh._client()
             known = client.known_cas()

@@ -10,6 +10,7 @@ Strings from the request are bleach-cleaned before use, passwords included: stor
 from the cleaned form, so it has to stay that way or existing passwords stop verifying.
 """
 
+import importlib
 import datetime
 import json
 import os
@@ -745,7 +746,9 @@ def _fileshare_cot(package, eud_callsign, sender_url):
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
 def send_file_to_user():
-    from raven.blueprints.marti_api import data_package_marti_api
+    # Import the module itself: the package re-exports a Blueprint under the
+    # same name, which has none of these helpers.
+    data_package_marti_api = importlib.import_module("raven.blueprints.marti_api.data_package_marti_api")
 
     username = request.form.get("username")
     if not username:

@@ -23,6 +23,13 @@
 - The database migration adds the radio networks table and a few device columns. It is
   safe to run over a database that already has some of them.
 
+### Fixed
+
+- Sending a file to a user from the web UI failed with a server error: the
+  code imported a web page handler that shares the data-package module's name.
+- The Network tab showed partner servers by ID instead of by name, for the
+  same reason.
+
 ## 2.5.27 (13 December 2026)
 
 ### Changed: Federation Hub "Users routing" replaces the "Fed group"
