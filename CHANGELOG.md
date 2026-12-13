@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (2.5.28)
+## 2.5.28 (13 December 2026)
 
 ### Added: Network tab for admins
 
