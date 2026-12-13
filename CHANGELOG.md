@@ -18,8 +18,15 @@ Federation Hub > Users routing.** Nothing is routed automatically on upgrade.
   bridge already tagged for a route just removed reach no partner.
 - Data from a partner Raven can't identify (for example while Federation Hub's admin
   API is down) is dropped rather than delivered.
-- The "Fed group" is deleted at startup, with its memberships and its mission and data
-  package links. Its former members are no longer federated until they're routed.
-  The `RAVEN_FEDHUB_FEDERATE_GROUP` setting is ignored; existing config files still load.
+- The "Fed group" is deleted once, on upgrade (by the database migration), with its
+  memberships and its mission and data package links. Its former members are no longer
+  federated until they're routed. A group named "Fed group" created afterwards is an
+  ordinary group and stays. The `RAVEN_FEDHUB_FEDERATE_GROUP` setting is ignored;
+  existing config files still load.
+- If the "Fed group" was some members' only group, it isn't deleted: it's renamed
+  "Fed group (removed)" and kept as an ordinary group that no longer federates, so
+  those users' devices don't fall back to sending to and reading `__ANON__` (anonymous
+  and plain TCP clients). Their usernames are logged and recorded in the Security
+  Audit trail ("federate_group_kept"); move them to other groups, then delete it.
 - Partner checks show a partner with no routed users as information ("No users routed
   to this server yet"), not as a warning.

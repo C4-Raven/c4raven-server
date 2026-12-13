@@ -73,8 +73,11 @@ shares nothing in either direction, and anything the bridge can't put down to
 a routed partner is dropped. Inbound federated CoT is attributed to the
 protected, switched-off `Server` account (`RAVEN_FEDHUB_FEDERATE_USERNAME`),
 which is in no group; cot_parser never falls back to its groups or `__ANON__`.
-The old "Fed group" (`RAVEN_FEDHUB_FEDERATE_GROUP`, now ignored) is deleted by
-`remove_federate_group` in `app.py` at startup. See
+The old "Fed group" (`RAVEN_FEDHUB_FEDERATE_GROUP`, now ignored) is retired
+once, on upgrade, by migration `c5f1a7d93e20` (`retire_federate_group`): it's
+deleted, unless that would leave a member with no group of their own (their
+devices would fall back to `__ANON__`), in which case it's kept, renamed
+"Fed group (removed)", as an ordinary group that doesn't federate. See
 [Federation Hub integration](#federation-hub-integration) below for the rest
 of that pipeline.
 

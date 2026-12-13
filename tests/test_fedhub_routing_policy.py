@@ -520,7 +520,7 @@ def test_enforce_current_changes_nothing_without_a_database():
     assert not changed and same == routed
 
 
-# --- the old "Fed group" is removed at startup -------------------------------------------------
+# --- the old "Fed group" is retired once, by migration c5f1a7d93e20 -------------------------------
 
 
 def _legacy_fed_group(app, name="Fed group", group_type="SYSTEM"):
@@ -576,76 +576,217 @@ def _links(app, group_id):
         )
 
 
-def test_startup_removes_the_fed_group_and_its_links(app):
-    from raven.app import create_default_groups
+
+def _migration(name="c5f1a7d93e20_federation_user_routes"):
+    import importlib.util
+    import os
+
+    import raven
+
+    path = os.path.join(os.path.dirname(raven.__file__), "migrations", "versions", f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _add_member(app, group_id, username, directions=("IN", "OUT")):
     from raven.extensions import db
-    from raven.models.DataPackage import DataPackage
-    from raven.models.Mission import Mission
+    from raven.models.GroupUser import GroupUser
     from raven.models.user import User
 
-    group_id = _legacy_fed_group(app)
-    assert _links(app, group_id) == (True, 1, 1, 1)
-    app.config["RAVEN_FEDHUB_FEDERATE_ENABLE"] = True
-    create_default_groups(app)
-    assert _links(app, group_id) == (False, 0, 0, 0)
     with app.app_context():
-        # The mission, the package and the Server account itself stay
-        assert db.session.get(Mission, "shared-mission") is not None
-        assert db.session.query(DataPackage).filter_by(hash="h-fed").count() == 1
-        assert db.session.query(User).filter_by(username="Server").count() == 1
-    # Idempotent: the next startup has nothing to do
-    create_default_groups(app)
+        user = User(username=username, email=f"{username}@example.com", password="x", active=True)
+        user.fs_uniquifier = f"u-{username}"
+        db.session.add(user)
+        db.session.flush()
+        for direction in directions:
+            db.session.add(GroupUser(user_id=user.id, group_id=group_id, direction=direction, enabled=True))
+        db.session.commit()
+        return user.id
+
+
+def _group(name):
+    """A SYSTEM group (inside an app context), committed."""
+    from raven.extensions import db
+    from raven.models.Group import Group
+
+    group = Group()
+    group.name = name
+    group.type = "SYSTEM"
+    group.bitpos = group.get_next_bitpos()
+    db.session.add(group)
+    db.session.commit()
+    return group
+
+
+def _retire(app):
+    """Runs the migration's one-time step on the app's (already migrated) database, inside the
+    app context as the server's own upgrade at startup does."""
+    from raven.extensions import db
+
+    with app.app_context():
+        with db.engine.begin() as conn:
+            return _migration().retire_federate_group(conn)
+
+
+def test_migration_retires_the_fed_group_and_its_links(app):
+    from raven.extensions import db
+    from raven.models.GroupUser import GroupUser
+
+    group_id = _legacy_fed_group(app)
+    with app.app_context():
+        ops_id = _group("Ops").id
+    # A member with another group of their own loses nothing by its going
+    mixed = _add_member(app, group_id, "mixed")
+    with app.app_context():
+        for direction in ("IN", "OUT"):
+            db.session.add(GroupUser(user_id=mixed, group_id=ops_id, direction=direction, enabled=True))
+        db.session.commit()
+    assert _links(app, group_id) == (True, 3, 1, 1)
+    assert _retire(app) == "deleted"
     assert _links(app, group_id) == (False, 0, 0, 0)
+    assert _links(app, ops_id)[:2] == (True, 2)
+    # Once: nothing left to do
+    assert _retire(app) == "none"
 
 
-def test_startup_removes_the_fed_group_even_with_federation_off(app):
+def test_a_fed_group_made_after_the_upgrade_survives_restarts(app):
+    # The upgrade ran when the app fixture was made; a group an admin names "Fed group" now is
+    # an ordinary group, and startup never touches it
     from raven.app import create_default_groups
 
     group_id = _legacy_fed_group(app)
-    app.config["RAVEN_FEDHUB_FEDERATE_ENABLE"] = False
-    create_default_groups(app)
-    assert _links(app, group_id)[0] is False
+    _add_member(app, group_id, "alice")
+    for federating in (True, False):
+        app.config["RAVEN_FEDHUB_FEDERATE_ENABLE"] = federating
+        create_default_groups(app)
+        assert _links(app, group_id) == (True, 3, 1, 1)
 
 
-def test_startup_keeps_an_admins_own_group_of_that_name(app):
-    from raven.app import create_default_groups
+def test_migration_keeps_the_fed_group_for_members_with_no_other_group(app):
+    from raven.extensions import db
+    from raven.models.AuditEvent import AuditEvent
+    from raven.models.Group import Group
+    from raven.models.GroupUser import GroupUser
 
-    group_id = _legacy_fed_group(app, group_type="USER")
-    create_default_groups(app)
-    assert _links(app, group_id) == (True, 1, 1, 1)
+    group_id = _legacy_fed_group(app)
+    with app.app_context():
+        ops_id = _group("Ops").id
+        _group("Fed group (removed)")
+    # Only sends in the Fed group (it'd publish to __ANON__ without it)
+    _add_member(app, group_id, "lonely-in")
+    # Sends in Ops but reads only the Fed group (it'd read __ANON__ without it)
+    lonely_out = _add_member(app, group_id, "lonely-out", directions=("OUT",))
+    # A disabled IN membership elsewhere doesn't count as a group of their own
+    lonely_disabled = _add_member(app, group_id, "lonely-disabled")
+    mixed = _add_member(app, group_id, "mixed")
+    with app.app_context():
+        db.session.add(GroupUser(user_id=lonely_out, group_id=ops_id, direction="IN", enabled=True))
+        db.session.add(GroupUser(user_id=lonely_disabled, group_id=ops_id, direction="IN", enabled=False))
+        db.session.add(GroupUser(user_id=lonely_disabled, group_id=ops_id, direction="OUT", enabled=True))
+        for direction in ("IN", "OUT"):
+            db.session.add(GroupUser(user_id=mixed, group_id=ops_id, direction=direction, enabled=True))
+        db.session.commit()
+
+    assert _retire(app) == "Fed group (removed) 2"
+    with app.app_context():
+        kept = db.session.get(Group, group_id)
+        assert kept.name == "Fed group (removed) 2" and kept.type == "SYSTEM"
+        assert "no longer federates" in kept.description
+        members = sorted(
+            (m.user.username, m.direction) for m in GroupUser.query.filter_by(group_id=group_id)
+        )
+        # Everyone keeps their memberships (they see each other as before), except the
+        # Federation Hub account, which is in no group now
+        assert members == sorted(
+            [("lonely-in", "IN"), ("lonely-in", "OUT"), ("lonely-out", "OUT"),
+             ("lonely-disabled", "IN"), ("lonely-disabled", "OUT"), ("mixed", "IN"), ("mixed", "OUT")]
+        )
+        audited = sorted(
+            e.username for e in AuditEvent.query.filter_by(action="federate_group_kept")
+        )
+        assert audited == ["lonely-disabled", "lonely-in", "lonely-out"]
+    assert _links(app, group_id)[2:] == (1, 1)
+    # It's no longer the old group: the next run leaves it alone
+    assert _retire(app) == "none"
 
 
-def test_startup_never_removes_anon_or_a_route_group(app):
-    from raven.app import remove_federate_group
+def test_migration_never_retires_anon_a_route_name_or_an_ldap_group(app):
+    from raven.models.Group import Group
 
+    ldap_id = _legacy_fed_group(app, group_type="LDAP")
+    assert _retire(app) == "none"
+    assert _links(app, ldap_id)[0] is True
+    with app.app_context():
+        if Group.query.filter_by(name="__ANON__").one_or_none() is None:
+            _group("__ANON__")
+        for name in (route_token("p"), ROUTED_MARKER):
+            _group(name)
     for name in ("__ANON__", route_token("p"), ROUTED_MARKER):
         app.config["RAVEN_FEDHUB_FEDERATE_GROUP"] = name
+        assert _retire(app) == "none"
         with app.app_context():
-            assert remove_federate_group(app) is False
+            assert Group.query.filter_by(name=name).count() == 1
 
 
-def test_startup_carries_on_when_the_cleanup_fails(app, monkeypatch):
-    from raven.app import create_default_groups
-    from raven.extensions import db
-    from raven.models.user import User
+def test_migration_follows_a_renamed_group_setting(app, monkeypatch):
+    group_id = _legacy_fed_group(app, name="Old Fed")
+    _add_member(app, group_id, "alice")  # only in that group: it's kept, renamed
+    # From the app running the upgrade ...
+    app.config["RAVEN_FEDHUB_FEDERATE_GROUP"] = "Old Fed"
+    assert _retire(app) == "Old Fed (removed)"
+    # ... or, without one, from the environment
+    module = _migration()
+    monkeypatch.setenv("RAVEN_FEDHUB_FEDERATE_GROUP", "Old Fed (removed)")
+    assert module._setting("RAVEN_FEDHUB_FEDERATE_GROUP", "Fed group") == "Old Fed (removed)"
+    monkeypatch.delenv("RAVEN_FEDHUB_FEDERATE_GROUP")
+    assert module._setting("RAVEN_FEDHUB_FEDERATE_GROUP", "Fed group") == "Fed group"
 
-    group_id = _legacy_fed_group(app)
-    with app.app_context():
-        db.session.query(User).filter_by(username="Server").delete()
-        db.session.commit()
-    real_execute = db.session.execute
 
-    def failing(statement, *args, **kwargs):
-        if "DELETE FROM groups_missions" in str(statement):
-            raise RuntimeError("database trouble")
-        return real_execute(statement, *args, **kwargs)
+def test_upgrade_retires_the_fed_group_in_the_migration_chain(tmp_path):
+    # The real revision chain on a database that predates Users routing: upgrade() itself does
+    # the retiring (no Flask app: the setting's default name)
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
 
-    app.config["RAVEN_FEDHUB_FEDERATE_ENABLE"] = True
-    with app.app_context():
-        monkeypatch.setattr(db.session, "execute", failing)
-        create_default_groups(app)  # doesn't raise
-        monkeypatch.undo()
-    # Rolled back as a whole (no half-removed group), and the next step still ran
-    assert _links(app, group_id)[:3] == (True, 1, 1)
-    with app.app_context():
-        assert db.session.query(User).filter_by(username="Server").count() == 1
+    chain = [_migration(n) for n in ("9c4e1d2b7a31_baseline", "4e932cbe1fb6_packages_tak_prereq_to_string",
+                                      "b7d3e5a1c2f4_user_source")]
+    routes = _migration()
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'm.db'}")
+
+    def seed(conn, name, members):
+        conn.execute(sa.text(
+            "INSERT INTO groups (name, type, bitpos, created, auto_join, locked) "
+            "VALUES (:n, 'SYSTEM', :b, '2026-01-01', 0, 0)"), {"n": name, "b": 10 + len(name)})
+        gid = conn.execute(sa.text("SELECT id FROM groups WHERE name = :n"), {"n": name}).scalar()
+        for uid, direction in members:
+            conn.execute(sa.text(
+                "INSERT INTO groups_users (user_id, group_id, direction, enabled) VALUES (:u, :g, :d, 1)"),
+                {"u": uid, "g": gid, "d": direction})
+        return gid
+
+    try:
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                for m in chain:
+                    m.upgrade()
+            for uid, username in ((1, "Server"), (2, "mixed")):
+                conn.execute(sa.text(
+                    "INSERT INTO user (id, username, active, fs_uniquifier) VALUES (:i, :u, 1, :f)"),
+                    {"i": uid, "u": username, "f": f"f{uid}"})
+            fed = seed(conn, "Fed group", [(1, "IN"), (2, "IN"), (2, "OUT")])
+            ops = seed(conn, "Ops", [(2, "IN"), (2, "OUT")])
+            conn.execute(sa.text("INSERT INTO groups_missions (mission_name, group_id) VALUES ('m', :g)"), {"g": fed})
+            conn.execute(sa.text(
+                "INSERT INTO data_packages_groups (data_package_id, group_id) VALUES (1, :g)"), {"g": fed})
+            with Operations.context(MigrationContext.configure(conn)):
+                routes.upgrade()
+        with engine.connect() as conn:
+            assert conn.execute(sa.text("SELECT name FROM groups ORDER BY name")).scalars().all() == ["Ops"]
+            for table in ("groups_users", "groups_missions", "data_packages_groups"):
+                assert conn.execute(sa.text(f"SELECT COUNT(*) FROM {table} WHERE group_id = :g"), {"g": fed}).scalar() == 0
+            assert conn.execute(sa.text("SELECT COUNT(*) FROM groups_users WHERE group_id = :g"), {"g": ops}).scalar() == 2
+    finally:
+        engine.dispose()

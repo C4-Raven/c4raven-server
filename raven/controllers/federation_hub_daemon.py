@@ -14,8 +14,8 @@ routing" tab) is the only thing that federates, and every path fails closed:
   routed users here, and then only to that partner's route group (its routed
   users). Events from unrouted or unidentifiable partners are dropped before
   anything is stored. A partner with no routed users shares nothing either way.
-The old "Fed group" (RAVEN_FEDHUB_FEDERATE_GROUP) is gone: raven.app removes
-it at startup and the setting is ignored.
+The old "Fed group" (RAVEN_FEDHUB_FEDERATE_GROUP) is gone: migration
+c5f1a7d93e20 retires it once, on upgrade, and the setting is ignored.
 
 Deliberately its OWN systemd service / OS process (like cot_parser and
 eud_handler already are), never imported by or run inside the main `raven`

@@ -632,9 +632,6 @@ def create_default_groups(app):
                 db.session.commit()
                 logger.info("Created the __ANON__ group")
 
-        # Every install, federating or not: a server that once federated loses the group too
-        remove_federate_group(app)
-
         if not config.get("RAVEN_FEDHUB_FEDERATE_ENABLE"):
             return
 
@@ -650,54 +647,6 @@ def create_default_groups(app):
             )
             db.session.commit()
             logger.info(f"Created the {username} user")
-
-
-# The old Federation Hub group's default name (RAVEN_FEDHUB_FEDERATE_GROUP, now ignored)
-LEGACY_FEDERATE_GROUP = "Fed group"
-
-
-def remove_federate_group(app):
-    """Deletes the old Federation Hub group ("Fed group", or RAVEN_FEDHUB_FEDERATE_GROUP if it
-    was renamed) and its memberships, mission and data package links. Users routing
-    (raven/fedhub_routing.py) replaced it: its members are no longer federated until an admin
-    routes them. Only a SYSTEM group of that name goes, never __ANON__ or a route group.
-    Idempotent, runs inside an app context, and never raises: a failure is logged and rolled
-    back so startup carries on."""
-    from sqlalchemy import delete
-
-    from raven.fedhub_routing import is_route_token
-    from raven.models.DataPackageGroup import DataPackageGroup
-    from raven.models.Group import Group, GroupTypeEnum
-    from raven.models.GroupMission import GroupMission
-    from raven.models.GroupUser import GroupUser
-
-    name = app.config.get("RAVEN_FEDHUB_FEDERATE_GROUP") or LEGACY_FEDERATE_GROUP
-    if not isinstance(name, str) or name == "__ANON__" or is_route_token(name):
-        return False
-    try:
-        group = db.session.execute(
-            select(Group).where(Group.name == name, Group.type == GroupTypeEnum.SYSTEM.value)
-        ).scalar_one_or_none()
-        if group is None:
-            return False
-        group_id = group.id
-        db.session.execute(delete(GroupUser).where(GroupUser.group_id == group_id))
-        db.session.execute(delete(GroupMission).where(GroupMission.group_id == group_id))
-        db.session.execute(delete(DataPackageGroup).where(DataPackageGroup.group_id == group_id))
-        db.session.execute(delete(Group).where(Group.id == group_id))
-        db.session.commit()
-        logger.warning(
-            f"Removed the old Federation Hub group '{name}': Users routing replaces it. Nothing is "
-            "federated until an administrator routes users on Federation Hub > Users routing"
-        )
-        return True
-    except Exception as e:  # noqa: BLE001 -- must never stop startup
-        try:
-            db.session.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-        logger.error(f"Couldn't remove the old Federation Hub group '{name}': {e}")
-        return False
 
 
 def load_bundled_icons(path=BUNDLED_ICONSETS_PATH) -> int:
