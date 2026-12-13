@@ -41,6 +41,9 @@ from raven.extensions import logger as raven_logger
 # <takv platform> of devices relayed over RF: no RabbitMQ queues, no supersede, owner kept
 RELAY_PLATFORMS = ("Meshtastic", "DMRCOT")
 
+# Seconds between two looks at the same relayed device from one gateway connection
+RELAY_RECHECK_SECONDS = 60
+
 # Characters buffered without a closing tag before the connection is dropped. Read at run time
 # (tests patch it).
 MAX_PENDING_COT_CHARS = 2 * 1024 * 1024
@@ -54,6 +57,80 @@ _DECLARED_EXCHANGES = (
     ("flask-socketio", "fanout", False),
     ("eud_control", "direct", True),
 )
+
+# ---- Network page (raven/blueprints/raven_api/radio_api.py)
+
+# eud_control routing key every connection's control queue is bound to; the API publishes
+# {"action": "radio_networks_changed"} on it after a radio network is added, changed or removed
+RADIO_NETWORKS_KEY = "__radio_networks__"
+RADIO_NETWORKS_CHANGED = "radio_networks_changed"
+# Seconds a handler process trusts its copy of the radio_networks table
+RADIO_NETWORKS_TTL = 15.0
+
+# Seconds between two writes of euds.msg_rate_per_min, and the rolling window it counts
+MSG_RATE_FLUSH_SECONDS = 30.0
+MSG_RATE_WINDOW_SECONDS = 60
+
+# Server-initiated TAK ping (eud_control action "tak_ping"). Read at run time (tests patch them).
+TAK_PING_TIMEOUT = 10.0
+TAK_PING_STALE_SECONDS = 20
+TAK_PING_MAX_PENDING = 8
+TAK_PING_UID_PREFIX = "raven-ping-"
+_TAK_PING_TYPES = ("t-x-c-t", "t-x-c-t-r")
+_PING_ID_RE = re.compile(r"[0-9a-f]{32}")
+_REPLY_TO_RE = re.compile(r"[A-Za-z0-9._:\-]{1,200}")
+
+_radio_networks_lock = threading.Lock()
+# Plain copies ({"id", "cidr"}) of the radio_networks rows, and when they were read (monotonic)
+_radio_networks_cache = {"networks": None, "loaded_at": 0.0}
+
+
+def invalidate_radio_networks():
+    """Forgets this process' copy of the radio networks: the next radio_networks() reads them."""
+    with _radio_networks_lock:
+        _radio_networks_cache["networks"] = None
+        _radio_networks_cache["loaded_at"] = 0.0
+
+
+def radio_networks(force=False):
+    """The radio networks ([{"id", "cidr"}]) from this process' cache, read again from the
+    database (db.session, so call it in an app context) when older than RADIO_NETWORKS_TTL or
+    when force. None when they couldn't be read and nothing is cached: callers must then leave
+    a device's network alone rather than clear it. A database error is logged and the previous
+    copy kept."""
+    with _radio_networks_lock:
+        cached = _radio_networks_cache["networks"]
+        fresh = time.monotonic() - _radio_networks_cache["loaded_at"] < RADIO_NETWORKS_TTL
+        if cached is not None and fresh and not force:
+            return cached
+    try:
+        from raven.models.RadioNetwork import RadioNetwork
+
+        rows = db.session.execute(select(RadioNetwork.id, RadioNetwork.cidr)).all()
+        networks = [{"id": row.id, "cidr": row.cidr} for row in rows]
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            db.session.rollback()
+        raven_logger.error(f"Couldn't read the radio networks: {e}")
+        return cached
+    with _radio_networks_lock:
+        _radio_networks_cache["networks"] = networks
+        _radio_networks_cache["loaded_at"] = time.monotonic()
+    return networks
+
+
+def tak_ping_cot(ping_id, now=None):
+    """The t-x-c-t the server sends for a TAK ping (uid "raven-ping-<ping_id>")."""
+    from datetime import timedelta
+
+    now = now or datetime.now(timezone.utc)
+    stamp = iso8601_string_from_datetime(now)
+    stale = iso8601_string_from_datetime(now + timedelta(seconds=TAK_PING_STALE_SECONDS))
+    return (
+        f'<event version="2.0" uid="{TAK_PING_UID_PREFIX}{ping_id}" type="t-x-c-t" how="h-g-i-g-o" '
+        f'time="{stamp}" start="{stamp}" stale="{stale}">'
+        '<point lat="0" lon="0" hae="0" ce="9999999" le="9999999"/><detail/></event>'
+    )
 
 
 def build_flask_app(import_name, configure_logging=None):
@@ -241,6 +318,15 @@ class EudHandler(socketserver.BaseRequestHandler):
     offline_chat_delivered = False
     last_rx_write = 0.0
 
+    # Network page: when this connection started (aware UTC; what euds.connected_since
+    # holds while it's live), the radio network it was matched to, and whether an admin
+    # disconnected it (eud_control "disconnect")
+    accepted_at = None
+    connected_at = None
+    radio_network_id = None
+    radio_network_cidr = None
+    admin_disconnected = False
+
     # Private state, also with safe defaults
     _closed = False
     _queues_set_up = False
@@ -355,8 +441,12 @@ class EudHandler(socketserver.BaseRequestHandler):
         self.send_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._channel_ready = threading.Event()
+        self.accepted_at = datetime.now(timezone.utc)
 
         self.app = self.create_app()
+
+        if not self.is_udp:
+            self._start_msg_rate_ticker()
 
         try:
             config = self.app.config
@@ -686,6 +776,13 @@ class EudHandler(socketserver.BaseRequestHandler):
         if self.uid:
             self.note_rx()
 
+        self.count_message(event)
+
+        # Before pong(): the answer to the server's own TAK ping is swallowed, never echoed back
+        # (echoing it would make a client that echoes pings bounce it forever) or published
+        if self.take_tak_ping_reply(event):
+            return
+
         if self.pong(event):
             return
 
@@ -711,6 +808,7 @@ class EudHandler(socketserver.BaseRequestHandler):
                 metrics.inc("raven_cot_dropped_total", metrics.DROP_UNAUTHENTICATED)
                 return
 
+        self.note_relayed_device(event)
         self.publish_cot(event)
 
     def publish_cot(self, event):
@@ -807,6 +905,12 @@ class EudHandler(socketserver.BaseRequestHandler):
                 "federated_from": None,
                 "last_status": "Connected",
             }
+            values.update(self.connection_facts())
+            self.connected_at = self.accepted_at or datetime.now(timezone.utc)
+            values["last_ip"] = self.client_ip_text()
+            values["connected_since"] = self.connected_at
+            self.radio_network_id = values.get("radio_network_id")
+            self.radio_network_cidr = values.get("radio_network")
             if device:
                 values["device"] = device
             if not keep_owner:
@@ -831,6 +935,7 @@ class EudHandler(socketserver.BaseRequestHandler):
                 db.session.commit()
                 eud = db.session.execute(select(EUD).where(EUD.uid == uid)).scalar_one()
 
+            self.record_connect_event(uid)
             self._deliver_clear_commands(uid)
             self.deliver_offline_chat(uid, platform)
 
@@ -994,6 +1099,8 @@ class EudHandler(socketserver.BaseRequestHandler):
         control = f"ctl.{uid}.{self.conn_token}"
         channel.queue_declare(queue=control, exclusive=True, auto_delete=True)
         channel.queue_bind(exchange="eud_control", queue=control, routing_key=uid)
+        # Radio network range changes (raven/blueprints/raven_api/radio_api.py) reach every connection
+        channel.queue_bind(exchange="eud_control", queue=control, routing_key=RADIO_NETWORKS_KEY)
         channel.basic_consume(queue=control, on_message_callback=self.on_control_message, auto_ack=True)
         channel.basic_publish(
             exchange="eud_control",
@@ -1089,7 +1196,13 @@ class EudHandler(socketserver.BaseRequestHandler):
                     self.logger.warning(f"Certificate {self.cert_serial} was revoked, disconnecting {self._ident()}")
                     self.close_connection()
                 return
+            if action == RADIO_NETWORKS_CHANGED:
+                self.on_radio_networks_changed()
+                return
             if message.get("uid") != self.uid:
+                return
+            if action == "tak_ping":
+                self.start_tak_ping(message)
                 return
             if action == "supersede":
                 if message.get("except") == self.conn_token:
@@ -1107,6 +1220,12 @@ class EudHandler(socketserver.BaseRequestHandler):
                     # fedhub_routing.unbind_route's last resort: this connection closes without
                     # unbinding its queue (it's "superseded"), so drop the route binding first
                     self._unbind_route_group(message.get("unbind_route"), check_membership=False)
+                else:
+                    # A plain {"action": "disconnect", "uid": uid} (remote clear, the Network
+                    # page): the queues stay bound as before, but the row is marked
+                    # Disconnected when this connection closes, unless the device is already
+                    # back on a newer connection
+                    self.admin_disconnected = True
                 self.superseded = True
                 self._cancel_consumers()
                 try:
@@ -1255,6 +1374,386 @@ class EudHandler(socketserver.BaseRequestHandler):
         except Exception as e:
             self.logger.error(f"Failed to publish the map update for {self.uid}: {e}")
 
+    # ------------------------------------------------------------------ via radio
+
+    def connection_facts(self):
+        """euds columns for how this connection reaches the server (raven/radio_link.py): the
+        transport, and the radio network (from the database, narrowest range wins) its address
+        is in. Call in an app context."""
+        from raven import radio_link
+
+        networks = radio_networks()
+        facts = radio_link.connection_facts(self.is_ssl, self.is_udp, self._client_ip(), networks or [])
+        if networks is None:
+            # The networks couldn't be read: leave the row's network as it is
+            facts.pop("radio_network", None)
+            facts.pop("radio_network_id", None)
+        return facts
+
+    def client_ip_text(self):
+        """The peer address as stored in euds.last_ip (IPv4-mapped IPv6 unwrapped), or None."""
+        from raven import radio_link
+
+        address = radio_link.parse_address(self._client_ip())
+        return str(address)[:64] if address is not None else None
+
+    def record_connect_event(self, uid):
+        """One eud_connect_events row for this new connection (the page's reconnects in the
+        last hour), pruning rows older than the hour. Call in an app context after the
+        registration commit; never raises."""
+        try:
+            from datetime import timedelta
+
+            from sqlalchemy import delete
+
+            from raven.models.EUDConnectEvent import WINDOW_SECONDS, EUDConnectEvent
+
+            now = datetime.now(timezone.utc)
+            db.session.add(EUDConnectEvent(eud_uid=uid, at=self.connected_at or now))
+            db.session.execute(
+                delete(EUDConnectEvent)
+                .where(EUDConnectEvent.at < now - timedelta(seconds=WINDOW_SECONDS))
+                .execution_options(synchronize_session=False)
+            )
+            db.session.commit()
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                db.session.rollback()
+            self.logger.error(f"Couldn't record the connection of {uid}: {e}")
+
+    def _is_live_connection(self):
+        return bool(self.uid) and not self.is_udp and not self.superseded and not self._closed
+
+    def _own_row(self, eud_model):
+        """WHERE clause for this connection's own euds row while it is the device's live
+        connection: a newer connection of the same device has another connected_since."""
+        return (eud_model.uid == self.uid) & (eud_model.connected_since == self.connected_at)
+
+    def reclassify_radio_network(self, force=False):
+        """Matches this connection's address against the radio networks again (force: read them
+        from the database now) and updates euds.radio_network / radio_network_id when the match
+        changed. Only for the device's live, registered connection. Returns True if it wrote.
+        Never raises."""
+        if not self._is_live_connection() or self.connected_at is None:
+            return False
+        from raven import radio_link
+        from raven.models.EUD import EUD
+
+        try:
+            with self._in_app():
+                try:
+                    networks = radio_networks(force=force)
+                    if networks is None:
+                        return False
+                    columns = radio_link.network_columns(radio_link.match_network(self._client_ip(), networks))
+                    if (
+                        columns["radio_network_id"] == self.radio_network_id
+                        and columns["radio_network"] == self.radio_network_cidr
+                    ):
+                        return False
+                    result = db.session.execute(
+                        update(EUD)
+                        .where(self._own_row(EUD))
+                        .values(**columns)
+                        .execution_options(synchronize_session=False)
+                    )
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+                    raise
+            self.radio_network_id = columns["radio_network_id"]
+            self.radio_network_cidr = columns["radio_network"]
+            if result.rowcount:
+                self.logger.info(f"{self._ident()} is now in radio network {columns['radio_network'] or 'none'}")
+                self._publish_eud_update(None)
+            return bool(result.rowcount)
+        except Exception as e:
+            self.logger.error(f"Couldn't re-check the radio network of {self._ident()}: {e}")
+            return False
+
+    def on_radio_networks_changed(self):
+        """eud_control "__radio_networks__": a radio network was added, changed or removed."""
+        invalidate_radio_networks()
+        if not self._is_live_connection():
+            return
+        try:
+            with self._released_db():
+                self.reclassify_radio_network(force=True)
+        except Exception as e:
+            self.logger.error(f"Couldn't re-check the radio network of {self._ident()}: {e}")
+
+    # ------------------------------------------------------------------ message rate
+
+    def count_message(self, event):
+        """Counts one received event for this connection's message rate, and for the relayed
+        device it reports when it's a gateway's relayed position report. In memory only:
+        flush_msg_rates() writes the rates."""
+        if self.is_udp:
+            return
+        from raven import radio_link
+
+        keys = [None]  # None: this connection's own device (its uid may not be known yet)
+        if self.uid and self.platform not in RELAY_PLATFORMS and radio_link.is_relayed_device_report(event, self.uid):
+            keys.append(event.attrs.get("uid"))
+        second = int(time.monotonic())
+        lock = self.__dict__.setdefault("_rate_lock", threading.Lock())
+        with lock:
+            buckets = self.__dict__.setdefault("_rate_buckets", {})
+            for key in keys:
+                counts = buckets.setdefault(key, {})
+                counts[second] = counts.get(second, 0) + 1
+
+    def _msg_rates(self, now):
+        """{key: messages in the last MSG_RATE_WINDOW_SECONDS} from the buckets, dropping
+        older seconds and keys with nothing left."""
+        cutoff = now - MSG_RATE_WINDOW_SECONDS
+        lock = self.__dict__.setdefault("_rate_lock", threading.Lock())
+        rates = {}
+        with lock:
+            buckets = self.__dict__.setdefault("_rate_buckets", {})
+            for key in list(buckets):
+                counts = buckets[key]
+                for second in [s for s in counts if s <= cutoff]:
+                    del counts[second]
+                rates[key] = float(sum(counts.values()))
+                if not counts and key is not None:
+                    del buckets[key]
+        return rates
+
+    def flush_msg_rates(self, now=None):
+        """Writes euds.msg_rate_per_min (messages in the last minute) for this connection's
+        device and the devices it relays, in one transaction, only where the value changed.
+        A relayed device's row is written only while it is relayed by this gateway. Then
+        re-checks the radio network (the cached networks expire after RADIO_NETWORKS_TTL).
+        Never raises."""
+        if not self._is_live_connection() or self.connected_at is None:
+            return
+        from raven.models.EUD import EUD
+
+        now = int(time.monotonic()) if now is None else now
+        rates = self._msg_rates(now)
+        written = self.__dict__.setdefault("_rates_written", {})
+        changes = {key: rate for key, rate in rates.items() if written.get(key) != rate}
+        # A relayed device not heard in the window: written once as 0, then forgotten
+        for key in [k for k in written if k is not None and k not in rates]:
+            del written[key]
+        gateway = self.callsign or self.uid
+        # Like note_rx: its own app context, and the forked child's pooled connection is
+        # released afterwards (a connection process must not sit on an idle DB connection)
+        with self._released_db():
+            try:
+                if changes:
+                    try:
+                        for key, rate in changes.items():
+                            if key is None:
+                                where = self._own_row(EUD)
+                            else:
+                                where = (EUD.uid == key) & (EUD.relayed_by == gateway)
+                            db.session.execute(
+                                update(EUD)
+                                .where(where)
+                                .values(msg_rate_per_min=rate)
+                                .execution_options(synchronize_session=False)
+                            )
+                        db.session.commit()
+                    except Exception:
+                        db.session.rollback()
+                        raise
+                    written.update(changes)
+                    for key, rate in changes.items():
+                        if key is not None and rate == 0:
+                            written.pop(key, None)
+            except Exception as e:
+                self.logger.debug(f"Couldn't write the message rate of {self._ident()}: {e}")
+            self.reclassify_radio_network()
+
+    @contextlib.contextmanager
+    def _released_db(self):
+        """A fresh app context whose DB session and pooled connections are released at the end.
+        For the msg-rate thread and the RabbitMQ thread's network re-check. Never raises on
+        the release."""
+        with self.app.app_context():
+            try:
+                yield
+            finally:
+                with contextlib.suppress(Exception):
+                    db.session.rollback()
+                    db.session.close()
+                    db.engine.dispose()
+
+    def _start_msg_rate_ticker(self):
+        stop = threading.Event()
+        self._rate_stop = stop
+
+        def tick():
+            while not stop.wait(MSG_RATE_FLUSH_SECONDS):
+                if self._closed or self.shutdown:
+                    return
+                self.flush_msg_rates()
+
+        threading.Thread(target=tick, name=f"MSGRATE_{self._client_ip()}", daemon=True).start()
+
+    def _stop_msg_rate_ticker(self):
+        stop = self.__dict__.get("_rate_stop")
+        if stop is not None:
+            stop.set()
+
+    # ------------------------------------------------------------------ TAK ping
+
+    def _pending_pings(self):
+        return self.__dict__.setdefault("_tak_pings", {})
+
+    def _ping_lock(self):
+        return self.__dict__.setdefault("_tak_ping_lock", threading.Lock())
+
+    def start_tak_ping(self, message):
+        """eud_control "tak_ping" {"uid", "ping_id", "reply_to"}: sends a t-x-c-t over this
+        connection and reports to reply_to whether the device answered it ("pong"), sent anything
+        else meanwhile ("traffic") or nothing ("none") within TAK_PING_TIMEOUT. Runs on the
+        RabbitMQ thread, so the send and the wait happen on a thread of their own."""
+        ping_id = message.get("ping_id")
+        reply_to = message.get("reply_to")
+        if not isinstance(reply_to, str) or not _REPLY_TO_RE.fullmatch(reply_to):
+            self.logger.warning(f"Ignoring a TAK ping for {self._ident()} without a valid reply_to")
+            return
+        if not isinstance(ping_id, str) or not _PING_ID_RE.fullmatch(ping_id):
+            self.logger.warning(f"Ignoring a TAK ping for {self._ident()} without a valid ping_id")
+            return
+        if self.superseded:
+            return  # the device's newer connection answers it
+        if self.is_udp:
+            self._publish_ping_result(ping_id, reply_to, "none", reason="udp")
+            return
+        if self._closed or self.shutdown:
+            self._publish_ping_result(ping_id, reply_to, "none", reason="closed")
+            return
+        state = {
+            "ping_id": ping_id,
+            "uid": TAK_PING_UID_PREFIX + ping_id,
+            "reply_to": reply_to,
+            "sent": None,
+            "rtt_ms": None,
+            "traffic": False,
+            "done": threading.Event(),
+        }
+        with self._ping_lock():
+            pending = self._pending_pings()
+            if state["uid"] in pending:
+                return  # the same ping delivered twice
+            if len(pending) >= TAK_PING_MAX_PENDING:
+                busy = True
+            else:
+                busy = False
+                pending[state["uid"]] = state
+        if busy:
+            self._publish_ping_result(ping_id, reply_to, "none", reason="busy")
+            return
+        threading.Thread(target=self.run_tak_ping, args=(state,), name=f"TAKPING_{ping_id[:8]}", daemon=True).start()
+
+    def run_tak_ping(self, state):
+        """Sends the ping, waits for the answer and publishes the outcome."""
+        reason = None
+        try:
+            state["sent"] = time.monotonic()
+            data = tak_ping_cot(state["ping_id"]).encode()
+            self._send(data)
+            metrics.inc("raven_bytes_sent_total", amount=len(data))
+        except Exception as e:
+            self.logger.warning(f"Couldn't send a TAK ping to {self._ident()}: {e}")
+            reason = "send_failed"
+        if reason is None:
+            state["done"].wait(TAK_PING_TIMEOUT)
+        with self._ping_lock():
+            self._pending_pings().pop(state["uid"], None)
+            rtt_ms = state["rtt_ms"]
+            traffic = state["traffic"]
+        if rtt_ms is not None:
+            outcome = "pong"
+        elif reason is None and traffic:
+            outcome = "traffic"
+        else:
+            outcome = "none"
+        self._publish_ping_result(state["ping_id"], state["reply_to"], outcome, rtt_ms=rtt_ms, reason=reason)
+
+    def take_tak_ping_reply(self, event):
+        """True (swallow the event) for the answer to a server TAK ping: any t-x-c-t or t-x-c-t-r
+        whose uid is "raven-ping-...", pending or not (a late echo must not be echoed back
+        either). Anything else received while pings are pending marks them as having seen
+        traffic."""
+        if self.is_udp:
+            return False
+        uid = event.attrs.get("uid") or ""
+        is_reply = event.attrs.get("type") in _TAK_PING_TYPES and uid.startswith(TAK_PING_UID_PREFIX)
+        if "_tak_pings" not in self.__dict__:
+            return is_reply
+        with self._ping_lock():
+            pending = self._pending_pings()
+            if is_reply:
+                state = pending.get(uid)
+                if state is not None and state["rtt_ms"] is None and state["sent"] is not None:
+                    state["rtt_ms"] = max(0, round((time.monotonic() - state["sent"]) * 1000))
+                    state["done"].set()
+                return True
+            for state in pending.values():
+                state["traffic"] = True
+        return False
+
+    def _publish_ping_result(self, ping_id, reply_to, outcome, rtt_ms=None, reason=None):
+        body = {
+            "ping_id": ping_id,
+            "outcome": outcome,
+            "rtt_ms": rtt_ms,
+            "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        if reason:
+            body["reason"] = reason
+        self._publish("", reply_to, json.dumps(body), expiration="60000")
+
+    def note_relayed_device(self, event):
+        """Records relayed_by on the euds row of a device whose position report arrives on this
+        connection under another uid: this device is a gateway relaying it over a radio. Only
+        updates existing rows (never creates one), skips a device that has its own live
+        connection, and looks at each relayed uid at most once a minute per connection, writing
+        only when relayed_by changes. Never raises."""
+        from raven import radio_link
+
+        if self.is_udp or not self.uid or self.platform in RELAY_PLATFORMS:
+            return
+        if not radio_link.is_relayed_device_report(event, self.uid):
+            return
+        relayed_uid = event.attrs.get("uid")
+        if "relays_noted" not in self.__dict__:
+            self.relays_noted = {}
+        now = time.monotonic()
+        last = self.relays_noted.get(relayed_uid)
+        if last is not None and now - last < RELAY_RECHECK_SECONDS:
+            return
+        self.relays_noted[relayed_uid] = now
+        gateway = self.callsign or self.uid
+        try:
+            from raven.models.EUD import EUD
+
+            # Like note_rx: its own app context, and the forked child's pooled connection is
+            # released afterwards
+            with self.app.app_context():
+                try:
+                    eud = db.session.execute(select(EUD).where(EUD.uid == relayed_uid)).scalar_one_or_none()
+                    if eud is None or eud.federated_from:
+                        return
+                    if eud.last_status == "Connected" and eud.connection_transport and not eud.relayed_by:
+                        return  # it has a live connection of its own; the gateway only echoes it
+                    if eud.relayed_by != gateway:
+                        eud.relayed_by = gateway
+                        db.session.commit()
+                        self.logger.info(f"{relayed_uid} is relayed by gateway {gateway}")
+                finally:
+                    with contextlib.suppress(Exception):
+                        db.session.rollback()
+                        db.session.close()
+                        db.engine.dispose()
+        except Exception as e:
+            self.logger.debug(f"Couldn't record that {gateway} relays {relayed_uid}: {e}")
+
     # ------------------------------------------------------------------ last received
 
     def note_rx(self):
@@ -1281,7 +1780,14 @@ class EudHandler(socketserver.BaseRequestHandler):
 
         with self._in_app():
             eud = db.session.execute(select(EUD).where(EUD.uid == self.uid)).scalar_one_or_none()
-            if eud is None or eud.last_status == "Connected":
+            if eud is None:
+                return
+            if eud.connected_since is None and self.connected_at is not None:
+                eud.connected_since = self.connected_at
+                if eud.last_status == "Connected":
+                    db.session.commit()
+                    return
+            if eud.last_status == "Connected":
                 return
             eud.last_status = "Connected"
             eud.last_event_time = _utcnow()
@@ -1325,18 +1831,46 @@ class EudHandler(socketserver.BaseRequestHandler):
             properties=pika.BasicProperties(expiration=self._ttl(), timestamp=int(closed_at.timestamp())),
         )
 
-    def _mark_disconnected(self):
+    def _mark_disconnected(self, only_if_current=False):
+        """Marks the row Disconnected and ends its live connection (connected_since and
+        msg_rate_per_min NULL; last_ip is kept so a lost radio can still be pinged), and clears
+        the message rate of the devices this gateway relayed. connected_since is only cleared
+        while it is still this connection's (a newer connection of the device keeps its own);
+        with only_if_current the status is too."""
         from raven.models.EUD import EUD
 
         try:
             with self._in_app():
-                db.session.execute(
-                    update(EUD)
-                    .where(EUD.uid == self.uid)
-                    .values(last_status="Disconnected")
-                    .execution_options(synchronize_session=False)
-                )
-                db.session.commit()
+                try:
+                    if not only_if_current:
+                        db.session.execute(
+                            update(EUD)
+                            .where(EUD.uid == self.uid)
+                            .values(last_status="Disconnected")
+                            .execution_options(synchronize_session=False)
+                        )
+                    if self.connected_at is not None:
+                        values = {"connected_since": None, "msg_rate_per_min": None}
+                        if only_if_current:
+                            values["last_status"] = "Disconnected"
+                        db.session.execute(
+                            update(EUD)
+                            .where(self._own_row(EUD))
+                            .values(**values)
+                            .execution_options(synchronize_session=False)
+                        )
+                        relayed = [k for k in self.__dict__.get("_rates_written", {}) if k is not None]
+                        if relayed:
+                            db.session.execute(
+                                update(EUD)
+                                .where(EUD.uid.in_(relayed), EUD.relayed_by == (self.callsign or self.uid))
+                                .values(msg_rate_per_min=None)
+                                .execution_options(synchronize_session=False)
+                            )
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+                    raise
         except Exception as e:
             self.logger.debug(f"Couldn't mark {self.uid} Disconnected: {e}")
 
@@ -1352,8 +1886,12 @@ class EudHandler(socketserver.BaseRequestHandler):
             self._closed = True
 
         self.logger.info(f"{self._client_ip()} disconnected")
+        self._stop_msg_rate_ticker()
 
         if self.superseded:
+            if self.admin_disconnected and self.uid:
+                # Queues stay; the row shows the device offline unless it's already back
+                self._mark_disconnected(only_if_current=True)
             self.logger.info(f"{self._ident()} was superseded: closing without touching its queues or status")
             self._run_rabbit(self._close_channel)
             self.shutdown = True

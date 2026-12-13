@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased (2.5.28)
+
+### Added: Network tab for admins
+
+- A new admin tab, **Network**, shows a live map of every local device heard in the last
+  24 hours, grouped by the radio network it connects through, or under "Internet &
+  cellular" for everything else.
+- Each device shows its health (live, stale or lost), whether it's a gateway, and which
+  devices a gateway relays. The EUDs page also shows when a device is connected over a
+  radio.
+- Admins can ping a radio two ways: a TAK ping (through its connection) and an ICMP ping
+  (to its address). Ping is offered for radios only, not internet or cellular devices.
+  "Ping all" pings every radio in a network at once.
+- Admins can disconnect a device from the tab.
+- Radio networks are the address ranges your IP radios hand out. Add, change and remove
+  them in the tab's range editor, which checks a range as you type.
+- Read-only admins can view the tab when given the "Network" area; addresses (IPs and
+  ranges) are hidden from them and they can't ping, disconnect or edit.
+- An optional Federation switch shows the partner servers and the users routed to each,
+  plus devices heard from partners.
+- The database migration adds the radio networks table and a few device columns. It is
+  safe to run over a database that already has some of them.
+
 ## 2.5.27 (13 December 2026)
 
 ### Changed: Federation Hub "Users routing" replaces the "Fed group"

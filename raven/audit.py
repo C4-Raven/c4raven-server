@@ -193,6 +193,8 @@ ADMIN_SKIPPED_VIEWS = frozenset(
         "rabbitmq_auth",
         "external_auth",
         "set_language",
+        # Network page: the range check the editor runs as the admin types (changes nothing)
+        "preview_network",
     )
 )
 
@@ -315,6 +317,14 @@ ADMIN_ACTION_LABELS = {
     "check_reachability": "Tested federation server reachability",
     # Data retention
     "put_retention": "Changed data retention settings",
+    # Network page
+    "create_network": "Added radio network",
+    "update_network": "Changed radio network",
+    "delete_network": "Removed radio network",
+    "ping_device": "Pinged device",
+    "ping_all_devices": "Pinged all devices of a radio network",
+    "cancel_ping_job": "Cancelled radio network ping",
+    "disconnect_device": "Disconnected device",
 }
 
 # Request fields shown as the event's target, first present wins (after any URL parameters)

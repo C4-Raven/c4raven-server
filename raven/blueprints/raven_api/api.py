@@ -520,7 +520,12 @@ def get_euds():
         ).all()
         return jsonify([{"uid": eud.uid, "callsign": eud.callsign} for eud in euds])
 
+    from raven.admin_view import is_admin_viewer
     from raven.models.user import User
+
+    # The radio network column holds addresses; its order would leak them to a read-only admin
+    if request.args.get("sort_by") == "radio_network" and is_admin_viewer(current_user):
+        return jsonify({"success": False, "error": "You do not have permission"}), 403
 
     query = visibility.apply(db.session.query(EUD), visibility.eud_clause())
     query = search(query, EUD, "callsign")

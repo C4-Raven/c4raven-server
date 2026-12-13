@@ -18,6 +18,7 @@ from raven.blueprints.raven_api.mission_api import data_sync_api
 from raven.blueprints.raven_api.onboard_api import onboard_api_blueprint
 from raven.blueprints.raven_api.package_api import packages_blueprint
 from raven.blueprints.raven_api.plugin_api import plugin_blueprint
+from raven.blueprints.raven_api.radio_api import radio_api_blueprint
 from raven.blueprints.raven_api.retention_api import retention_api_blueprint
 from raven.blueprints.raven_api.scheduler_api import scheduler_api_blueprint
 from raven.blueprints.raven_api.security_audit_api import security_audit_api_blueprint
@@ -54,6 +55,7 @@ raven_api.register_blueprint(group_api)
 raven_api.register_blueprint(federation_hub_api)
 raven_api.register_blueprint(eud_stats_blueprint)
 raven_api.register_blueprint(plugin_blueprint)
+raven_api.register_blueprint(radio_api_blueprint)
 raven_api.register_blueprint(supporting_document_api)
 raven_api.register_blueprint(token_api_blueprint)
 raven_api.register_blueprint(onboard_api_blueprint)

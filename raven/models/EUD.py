@@ -2,13 +2,14 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from flask import g, has_request_context
-from sqlalchemy import BigInteger
+from sqlalchemy import BigInteger, DateTime, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from raven.extensions import db
 from raven.models.Certificate import current_certificate
 from raven.models.Chatrooms import Chatroom  # noqa: F401
 from raven.models.columns import ref, text
+from raven.models.RadioNetwork import RadioNetwork  # noqa: F401  (euds.radio_network_id's table)
 from raven.models.serialization import attribute_of, columns, iso_or_none
 from raven.models.Team import Team  # noqa: F401  (needed by migrations/autogenerate)
 
@@ -48,6 +49,23 @@ class EUD(db.Model):
     federated_from: Mapped[str | None] = text()
     # Naive UTC time anything last arrived from the device (see raven/offline_chat.py)
     last_rx_at: Mapped[datetime | None] = mapped_column()
+    # How the device last reached the server (see raven/radio_link.py): "tls" | "tcp" | "udp" for
+    # its own connection, the radio network (CIDR) it connected from, and the gateway (callsign,
+    # else uid) whose connection relays it. NULL when unknown.
+    connection_transport: Mapped[str | None] = text()
+    radio_network: Mapped[str | None] = text()
+    relayed_by: Mapped[str | None] = text()
+    # Network page (raven/blueprints/raven_api/radio_api.py). last_ip: the address the
+    # device last connected from, admin-only, kept after it disconnects so a lost radio can still
+    # be pinged. connected_since: start of its live connection, NULL when not connected.
+    # msg_rate_per_min: messages in the last minute, written every 30 s by its connection.
+    # radio_network_id: the matched radio network (radio_network above holds its CIDR text).
+    last_ip: Mapped[str | None] = text(length=64)
+    connected_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    msg_rate_per_min: Mapped[float | None] = mapped_column()
+    radio_network_id: Mapped[int | None] = mapped_column(
+        ForeignKey("radio_networks.id", ondelete="SET NULL")
+    )
 
     user = relationship("User", back_populates="euds")
     team = relationship("Team", back_populates="euds")
@@ -95,6 +113,24 @@ class EUD(db.Model):
         except Exception:
             return None
 
+    def via_radio(self):
+        """Why the device is (probably) connected over a radio, or None (raven.radio_link). For
+        API responses only: read-only admins never get the radio network's address."""
+        try:
+            from flask import current_app
+            from flask_security import current_user
+
+            from raven import radio_link
+            from raven.admin_view import is_admin_viewer
+
+            try:
+                hide = is_admin_viewer(current_user)
+            except Exception:
+                hide = True
+            return radio_link.via_radio(self, current_app.config, hide_network=hide)
+        except Exception:
+            return None
+
     def serialize(self):
         out = columns(self, _DESCRIPTION)
         out.update(
@@ -134,4 +170,5 @@ class EUD(db.Model):
         # a client merging the update keeps the name it already has.
         if has_request_context():
             out["federated_from_name"] = self.federated_from_name()
+            out["via_radio"] = self.via_radio()
         return out
