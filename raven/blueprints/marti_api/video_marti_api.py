@@ -136,7 +136,12 @@ def post_vcm():
 def get_vcm():
     try:
         hostname = _hostname()
-        itak = "iTAK" in (request.headers.get("User-Agent") or "")
+        # iTAK and TAKX ignore <protocol> and build the stream URL from <address>, <port> and
+        # <path> alone ("tak.example:8554/live/cam" -> "Protocol not found"), so they get the
+        # full rtsp:// URL in <address>. TAKX identifies as its Java runtime ("Java/17...").
+        # ATAK and WinTAK combine the fields themselves and keep the bare host name.
+        agent = request.headers.get("User-Agent") or ""
+        full_url = "iTAK" in agent or "TAKX" in agent or agent.startswith("Java/")
         feeds = []
         # Unauthenticated callers get no partner's feeds (raven.federation_visibility)
         visibility = federation_visibility.for_request()
@@ -149,7 +154,7 @@ def get_vcm():
             if address is None:
                 address = fromstring("<address/>")
                 feed.append(address)
-            if itak:
+            if full_url:
                 protocol = _child_text(feed, "protocol") or stream.protocol or "rtsp"
                 port = _child_text(feed, "port") or stream.port
                 feed_path = _child_text(feed, "path") or stream.path or ""
