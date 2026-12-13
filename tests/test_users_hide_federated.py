@@ -127,3 +127,26 @@ def test_users_carry_online_and_federated_from(admin):
     assert fed["online"] is False
     assert fed["federated_from"] == PEER
     assert "federated_from_name" in fed
+
+
+def test_federated_online_follows_last_heard():
+    """A federated device is online while its partner relays it (heard in the last 10 min)."""
+    from datetime import datetime, timedelta, timezone
+
+    from raven.models.EUD import EUD
+    from raven.models.user import _eud_online
+
+    now = datetime.now(timezone.utc)
+    recent = EUD(uid="f1", federated_from=PEER, last_event_time=now - timedelta(minutes=2))
+    old = EUD(uid="f2", federated_from=PEER, last_event_time=now - timedelta(minutes=30))
+    naive = EUD(uid="f3", federated_from=PEER, last_rx_at=(now - timedelta(seconds=30)).replace(tzinfo=None))
+    gone = EUD(uid="f4", federated_from=PEER, last_status="Disconnected", last_event_time=now)
+    never = EUD(uid="f5", federated_from=PEER)
+    assert _eud_online(recent) is True
+    assert _eud_online(old) is False
+    assert _eud_online(naive) is True
+    assert _eud_online(gone) is False
+    assert _eud_online(never) is False
+    # Local devices still go by the live connection only.
+    assert _eud_online(EUD(uid="l1", last_status="Connected")) is True
+    assert _eud_online(EUD(uid="l2", last_status="Disconnected", last_event_time=now)) is False

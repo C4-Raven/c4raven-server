@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import sqlalchemy.exc
 from flask import current_app
 from flask_security.models import fsqla_v3 as fsqla
@@ -27,6 +29,25 @@ _ACCOUNT = (
     "id", "username", "active", "site_access", "last_login_at", "current_login_at",
     "last_login_ip", "current_login_ip", "email", "login_count", "cert_validity_days",
 )  # fmt: skip
+
+# A federated device is not connected to this server: it counts as online while its partner
+# keeps relaying it, i.e. it was heard in the last 10 minutes (the Network tab's "lost" limit,
+# raven.blueprints.raven_api.radio_api.LOST_S).
+FEDERATED_ONLINE_S = 600
+
+
+def _eud_online(eud):
+    """A local device: connected now. A federated one: heard recently and not marked offline."""
+    if not eud.federated_from:
+        return eud.last_status == "Connected"
+    if eud.last_status == "Disconnected":
+        return False
+    heard = [t for t in (eud.last_rx_at, eud.last_event_time) if t is not None]
+    if not heard:
+        return False
+    last = max(t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in heard)
+    return (datetime.now(timezone.utc) - last).total_seconds() <= FEDERATED_ONLINE_S
+
 
 # JSON key -> (relationship, method rendering each item)
 _RELATED = {
@@ -96,7 +117,7 @@ class User(db.Model, fsqla.FsUserMixin):
         euds = list(self.euds or [])
         federated = next((e for e in euds if e.federated_from), None)
         return {
-            "online": any(e.last_status == "Connected" for e in euds),
+            "online": any(_eud_online(e) for e in euds),
             "federated_from": federated.federated_from if federated else None,
             "federated_from_name": federated.federated_from_name() if federated else None,
         }
