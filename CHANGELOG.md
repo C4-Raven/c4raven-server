@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.5.27 (13 December 2026)
 
 ### Changed: Federation Hub "Users routing" replaces the "Fed group"
 
