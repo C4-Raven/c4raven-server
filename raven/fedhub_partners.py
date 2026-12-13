@@ -616,6 +616,22 @@ def dial_conflicts(entries, connections):
     return flagged
 
 
+def _routed(spec, partner_id):
+    """A share filter set by Users routing (raven/fedhub_routing.py)."""
+    from raven.fedhub_routing import is_routed_share
+
+    return is_routed_share(spec, partner_id)
+
+
+def shown_filter(rule):
+    """A rule's filter as admins see and edit it: without the block Users routing adds to
+    partners that have no routed users (fedhub_routing.with_marker). filter_from_rule is the
+    filter as the hub has it."""
+    from raven.fedhub_routing import without_marker
+
+    return without_marker(filter_from_rule(rule))
+
+
 def partner_problems(entry, policy, own_uid, known_cas, conns, now=None, dial_conflict=False):
     problems = []
     if entry["ca_uid"] and not find_ca(known_cas, uid=entry["ca_uid"]):
@@ -628,8 +644,10 @@ def partner_problems(entry, policy, own_uid, known_cas, conns, now=None, dial_co
         problems.append("no_rule_out")
     if not receive:
         problems.append("no_rule_in")
-    share_type = filter_from_rule(share)["type"] if share else "allGroups"
-    receive_type = filter_from_rule(receive)["type"] if receive else "allGroups"
+    share_type = shown_filter(share)["type"] if share else "allGroups"
+    if share and _routed(filter_from_rule(share), entry["id"]):
+        share_type = "allGroups"  # Users routing: only the routed users' events are shared
+    receive_type = shown_filter(receive)["type"] if receive else "allGroups"
     if share_type != "allGroups" or (_kind(entry) == "raven_hub" and receive_type != "allGroups"):
         problems.append("filter_not_all_groups")
     if dial_conflict:
@@ -690,8 +708,8 @@ def build_partner(entry, policy, own_uid, known_cas, conns=None, metrics=None, n
         "ca": ca,
         "outgoing": out,
         "interconnected": bool((ca_node or {}).get("config", {}).get("interconnected", False)),
-        "share": filter_from_rule(share) if share else dict(NO_RULE),
-        "receive": filter_from_rule(receive) if receive else dict(NO_RULE),
+        "share": shown_filter(share) if share else dict(NO_RULE),
+        "receive": shown_filter(receive) if receive else dict(NO_RULE),
         "enabled": enabled,
         "status": status,
         "connections": conns,
@@ -1107,8 +1125,13 @@ def reachability(host, port, resolver=resolve, connector=tcp_connect):
     return result
 
 
+def no_users_routed_text():
+    return gettext("No users routed to this server yet — it shares nothing until you route users")
+
+
 def _check(code, level, title, detail, fix=None):
-    item = {"code": code, "ok": level in ("ok", "skipped"), "level": level, "title": title, "detail": detail}
+    # "info": nothing wrong, but worth knowing (a partner nobody is routed to shares nothing)
+    item = {"code": code, "ok": level in ("ok", "skipped", "info"), "level": level, "title": title, "detail": detail}
     if fix:
         item["fix"] = fix
     return item
@@ -1161,11 +1184,30 @@ def build_checks(entry, partner, policy, own_uid, known_cas, connections, resolv
 
     share = partner["share"]["type"]
     receive = partner["receive"]["type"]
+    # Users routing (raven/fedhub_routing.py) is the only thing that federates: a partner with
+    # no routed users (annotate_partners' count; None when not annotated) shares nothing either
+    # way. That's information, not a fault.
+    routed_users = partner.get("routed_users")
+    no_users = routed_users == 0
     title = gettext("Group filters will let data through")
-    if share not in ("allGroups", "none") or (partner["kind"] == "raven_hub" and receive not in ("allGroups", "none")):
+    raven_receive_filtered = partner["kind"] == "raven_hub" and receive not in ("allGroups", "none")
+    if no_users:
+        checks.append(_check("filter_compatible", "info", title, no_users_routed_text(),
+                             gettext("Route users to this server on Federation Hub > Users routing")))
+    elif raven_receive_filtered:
         checks.append(_check("filter_compatible", "warning", title,
-                             gettext("Raven doesn't send group names to the hub, so a group filter on data "
-                                     "from Raven blocks everything"),
+                             gettext("Raven labels what it shares with routing names, not group names, so a "
+                                     "group filter on data from a Raven server blocks it"),
+                             gettext("Receive \"Everything\" from Raven servers")))
+    elif _routed(partner["share"], partner["id"]):
+        checks.append(_check("filter_compatible", "ok", title, gettext("Only routed users are shared")))
+    elif routed_users:
+        checks.append(_check("filter_compatible", "warning", title,
+                             gettext("What we share with them isn't limited to their routed users"),
+                             gettext("Open Users routing and save this server's users again, or use Repair")))
+    elif share not in ("allGroups", "none"):
+        checks.append(_check("filter_compatible", "warning", title,
+                             gettext("A group filter on what we share with them can block routed users' data"),
                              gettext("Share \"Everything\" unless both sides use federated group mapping")))
     else:
         checks.append(_check("filter_compatible", "ok", title, gettext("Everything is shared")))
@@ -1225,12 +1267,16 @@ def build_checks(entry, partner, policy, own_uid, known_cas, connections, resolv
 
     traffic = partner["traffic"]
     flowing = (traffic["msgs_in"] + traffic["msgs_out"]) > 0
-    checks.append(_check("traffic_flowing", "ok" if flowing else "warning", gettext("Data is flowing"),
-                         gettext("%(sent)s sent, %(received)s received", sent=traffic["msgs_out"],
-                                 received=traffic["msgs_in"]) if flowing
-                         else gettext("No messages yet"),
-                         None if flowing else gettext("Move a device on either side; TAK Servers also need "
-                                                      "Manage Groups set for the hub federate")))
+    if not flowing and no_users:
+        checks.append(_check("traffic_flowing", "info", gettext("Data is flowing"), no_users_routed_text(),
+                             gettext("Route users to this server on Federation Hub > Users routing")))
+    else:
+        checks.append(_check("traffic_flowing", "ok" if flowing else "warning", gettext("Data is flowing"),
+                             gettext("%(sent)s sent, %(received)s received", sent=traffic["msgs_out"],
+                                     received=traffic["msgs_in"]) if flowing
+                             else gettext("No messages yet"),
+                             None if flowing else gettext("Move a device on either side; TAK Servers also need "
+                                                          "Manage Groups set for the hub federate")))
 
     title = gettext("Their CA isn't about to expire")
     left = days_left(partner["ca"]["expires"] if partner["ca"] else None, now)
@@ -1399,8 +1445,12 @@ def prepare_for_save(policy):
     return policy
 
 
-def apply_policy(client, new_policy, previous=None, logger=None, own_uid=None):
+def apply_policy(client, new_policy, previous=None, logger=None, own_uid=None, enforce_routes=True):
     """Save + activate + confirm (re-read the active policy).
+
+    With ``own_uid`` the share rules are first set as Users routing needs them, from the
+    routes in the database (fedhub_routing.enforce_current), so no policy write undoes
+    routing. ``enforce_routes=False`` only for putting back exactly what the hub had.
 
     On failure the previous policy (if there was one) is saved and activated again and the
     original error is re-raised with ``undo_safe = True``: the caller may undo its own other
@@ -1409,6 +1459,10 @@ def apply_policy(client, new_policy, previous=None, logger=None, own_uid=None):
     500 error with ``undo_safe = False`` is raised instead and the caller must leave
     everything in place.
     """
+    if enforce_routes and own_uid:
+        from raven.fedhub_routing import enforce_current
+
+        new_policy, _ = enforce_current(new_policy, own_uid)
     new_policy = prepare_for_save(new_policy)
     name = new_policy.get("name")
     stage = "save"

@@ -207,48 +207,22 @@ def test_certificate_authority_no_longer_chdirs(app):
 # ---------------------------------------------------------------- federated group routing
 
 
-def test_allowed_target_groups_keeps_existing_shared_groups_only(app):
-    import time
-
-    from raven.controllers import federation_hub_daemon as fhd
-
-    bridge = object.__new__(fhd.FigFederateClient)
-    bridge._local_groups = {"Fed", "Cyan", "Link: alice and bob", "__uv__alice__bob", "__ANON__"}
-    bridge._local_groups_at = time.monotonic()
-    bridge._rejected_group_logged = {}
-
-    allowed = bridge._allowed_target_groups(
-        ["Fed", "Cyan", "Link: alice and bob", "__uv__alice__bob", "__ANON__", "Nope", "Fed"],
-        "peer",
-    )
-    assert allowed == ["Fed", "Cyan"]
-    assert ("peer", "Nope") in bridge._rejected_group_logged
-
-
 def test_federated_event_to_a_link_group_is_not_routed_there(app, monkeypatch):
-    from tests.test_federated_eud_status import SA, T, UID, _bridge
+    # Users routing: a partner's event goes to its route group only, whatever groups it names
+    from tests.test_federated_eud_status import PEER, SA, T, UID, _bridge
+    from raven.fedhub_routing import route_token
     from raven.proto.federation import fig_pb2
-    from raven.controllers import federation_hub_daemon as fhd
 
     remote = _bridge(monkeypatch)
     remote._on_outbound_message({"uid": UID, "cot": SA.format(uid=UID, t=T)}, "Fed")
     event = list(remote._outbound_queue.queue)[0].event
 
     bridge = _bridge(monkeypatch)
-    monkeypatch.setattr(bridge, "_local_group_names", lambda: {"Fed", "Link: alice and bob"}, raising=False)
-
-    # Legitimate configured group: routed as before
-    bridge._handle_federated_event(fig_pb2.FederatedEvent(event=event, federateGroups=["Fed"]), None)
-    message = json.loads(bridge.published[-1])
-    assert message["target_groups"] == ["Fed"] and not message["target_groups_rejected"]
-
-    # Only a local-only group named: no target groups, and cot_parser must not fall back
-    bridge._injected = fhd._RoundTripLog()
     bridge._handle_federated_event(
-        fig_pb2.FederatedEvent(event=event, federateGroups=["Link: alice and bob"]), None
+        fig_pb2.FederatedEvent(event=event, federateGroups=["Link: alice and bob", "__ANON__", "Fed"]), None
     )
     message = json.loads(bridge.published[-1])
-    assert message["target_groups"] == [] and message["target_groups_rejected"]
+    assert message["target_groups"] == [route_token(PEER)] and not message["target_groups_rejected"]
 
 
 class _Channel:

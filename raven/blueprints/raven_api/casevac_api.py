@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from werkzeug.datastructures import ImmutableMultiDict
 
 from raven.blueprints.raven_api.api import paginate, route_cot, search
+from raven import federation_visibility
 from raven.extensions import db, logger, socketio
 from raven.forms.casevac_form import CasEvacForm
 from raven.forms.zmist_form import ZmistForm
@@ -47,6 +48,8 @@ def _edit_forbidden():
 @auth_required()
 def query_casevac():
     query = db.session.query(CasEvac)
+    visibility = federation_visibility.for_request()
+    query = visibility.apply(query, visibility.sender_clause(CasEvac.sender_uid))
     if request.args.get("callsign"):
         # The callsign of the device that sent the request
         query = query.join(EUD, EUD.uid == CasEvac.sender_uid)

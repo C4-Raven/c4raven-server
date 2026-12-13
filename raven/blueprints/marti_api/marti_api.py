@@ -20,6 +20,7 @@ from werkzeug.utils import secure_filename
 
 import raven
 from raven.cert_revocation import is_revoked
+from raven import federation_visibility
 from raven.extensions import db, logger
 from raven.functions import datetime_from_iso8601_string, iso8601_string_from_datetime
 from raven.marti_auth import marti_caller_required
@@ -84,9 +85,10 @@ def _client_endpoint(eud) -> dict:
 @marti_caller_required
 def client_end_points():
     # Only devices that have actually reported in (a callsign and a last event) are listed
+    visibility = federation_visibility.for_request()
     data = [
         _client_endpoint(eud)
-        for eud in db.session.execute(select(EUD)).scalars()
+        for eud in db.session.execute(visibility.apply(select(EUD), visibility.eud_clause())).scalars()
         if eud.callsign and eud.last_event_time is not None
     ]
 
@@ -121,6 +123,8 @@ def marti_config():
 def export_mission_kml():
     uid = request.args.get("uid")
     eud = db.session.execute(select(EUD).filter_by(uid=uid)).scalar() if uid else None
+    if eud is not None and not federation_visibility.for_request().can_see_eud(eud):
+        eud = None
     if not eud:
         return jsonify({"success": False, "error": gettext("No such UID: %(uid)s", uid=uid)}), 400
 

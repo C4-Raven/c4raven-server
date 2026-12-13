@@ -214,6 +214,24 @@ def create_user():
     return _ok()
 
 
+def _forget_routes(user_id):
+    """Drops a user's Federation Hub routes (staged); returns the partners left without routed
+    users, for _release_partners once the deletion is committed."""
+    from raven.fedhub_routing import forget_user
+
+    return forget_user(user_id)
+
+
+def _release_partners(partner_ids):
+    """Puts back the share filter of partners that just lost their last routed user. Never
+    raises (the hub being down is logged)."""
+    if not partner_ids:
+        return
+    from raven.blueprints.raven_api.federation_hub_api import release_unrouted_partners
+
+    release_unrouted_partners(partner_ids)
+
+
 @user_api_blueprint.route("/api/user/delete", methods=["POST"])
 @auth_required()
 @roles_accepted(ADMIN_ROLE)
@@ -253,6 +271,7 @@ def delete_user():
 
         db.session.query(GroupUser).filter(GroupUser.user_id == user.id).delete(synchronize_session=False)
         db.session.query(UserFilterMember).filter(UserFilterMember.user_id == user.id).delete(synchronize_session=False)
+        unrouted = _forget_routes(user.id)
         app.security.datastore.delete_user(user)
         db.session.commit()
     except BaseException as e:
@@ -261,6 +280,7 @@ def delete_user():
         logger.debug(traceback.format_exc())
         return _error(gettext("Failed to delete user: %(e)s", e=str(e)), 400)
 
+    _release_partners(unrouted)
     _audit("user_admin", "user_deleted", username)
     return _ok()
 
@@ -877,9 +897,13 @@ def get_user_groups():
         .filter(GroupUser.user_id == user.id)
         .all()
     )
+    from raven.fedhub_routing import is_route_token
+
+    # Federation Hub route groups are managed on the Federation Hub page, not here
     results = [
         {"group_name": group.name, "direction": membership.direction, "active": bool(membership.enabled)}
         for membership, group in memberships
+        if not is_route_token(group.name)
     ]
     return _ok(results=results)
 
@@ -913,10 +937,12 @@ def add_user_to_groups():
     if not user:
         return _error(gettext("User %(username)s doesn't exist", username=username), 404)
 
+    from raven.fedhub_routing import is_route_token
+
     for group_name in groups:
         group_name = _clean(group_name)
         group = db.session.query(Group).filter_by(name=group_name).first()
-        if group is None:
+        if group is None or is_route_token(group.name):
             return _error(gettext("Group %(group_name)s doesn't exist", group_name=group_name), 404)
         membership = GroupUser()
         membership.user_id = user.id

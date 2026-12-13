@@ -16,8 +16,10 @@ from flask_security import current_user, roles_required
 
 from raven.admin_view import admin_view
 from raven import fedhub_partners as fp
+from raven import fedhub_routing as routing
 from raven.audit import record_admin_action
-from raven.extensions import logger
+from raven.extensions import db, logger
+from raven.models.FederationUserRoute import FederationUserRoute  # noqa: F401 (create_all in tests)
 
 # How long a 2FA check stays valid before the admin has to re-verify to
 # download the Federation Hub admin cert again.
@@ -483,7 +485,8 @@ def save_policy():
     """Saves a whole policy; with ?activate=1 also makes it the active one (the advanced
     editor's "Save & apply" -- a save alone isn't enforced by the broker)."""
     if not fp.parse_bool(request.args.get("activate"), False):
-        return _proxy("POST", "/saveFederationPolicy", json=request.json)
+        # Saving the active policy's name also rewrites the file the hub loads at its next start
+        return _proxy_routed_save("/saveFederationPolicy")
 
     body = request.get_json(silent=True)
     if not isinstance(body, dict) or not body.get("name"):
@@ -516,7 +519,25 @@ def save_policy():
 @federation_hub_api.route("/api/fedhub/policy/core", methods=["POST"])
 @roles_required("administrator")
 def save_core_policy():
-    return _proxy("POST", "/saveFederationCorePolicy", json=request.json)
+    # Saving the active policy's graph changes what the hub enforces at once
+    # (FederationHubPolicyManagerImpl.saveCorePolicyFile), so Users routing has to be in it
+    return _proxy_routed_save("/saveFederationCorePolicy")
+
+
+def _proxy_routed_save(path):
+    """Passes a policy save through to the hub with its share rules set as Users routing
+    needs them (fedhub_routing.enforce_current), under the policy lock."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("policy"), dict):
+        return _proxy("POST", path, json=request.json)
+    try:
+        with fp.policy_lock():
+            own = fp.own_ca(_client().known_cas())
+            if own:
+                body, _ = routing.enforce_current(body, own["uid"])
+            return _proxy("POST", path, json=body)
+    except fp.PartnerError as e:
+        return _partner_error(e)
 
 
 @federation_hub_api.route("/api/fedhub/policy/view", methods=["POST"])
@@ -653,6 +674,7 @@ def _partner_view(client, policy, known, partner_id):
     partners, _, _ = fp.build_partners(policy, own["uid"], known, connections, metrics, _bridge_uid())
     for partner in partners:
         if partner["id"] == partner_id:
+            routing.annotate_partners([partner], policy, own["uid"])
             return partner, connections
     raise fp.PartnerError(
         "not_found", gettext("That partner isn't in the active federation policy"), 404
@@ -763,7 +785,7 @@ def get_overview():
     own_out["connected"] = bool(bridge_conns)
     if bridge["enabled"] and not bridge_conns:
         body["problems"].append("bridge_not_connected")
-    body["partners"] = partners
+    body["partners"] = routing.annotate_partners(partners, policy, own_uid)
     body["unattributed_connections"] = rest
     return jsonify(body)
 
@@ -853,6 +875,10 @@ def create_partner():
                 except fp.PartnerError as e:
                     logger.warning(f"Federation Hub: couldn't rename CA: {e.message}")
 
+            # Routes left behind under this id (the partner was removed outside Raven) would
+            # list users the new partner's share filter doesn't route, and would make the
+            # policy write below route it
+            _drop_routes(existing["uid"])
             try:
                 new_policy, partner_id = fp.add_partner(
                     policy,
@@ -962,8 +988,18 @@ def update_partner(partner_id):
                     known = [dict(c, nickname=changes["name"]) if c is ca else c for c in known]
             try:
                 new_policy, new_id = fp.update_partner(previous, own, partner_id, changes)
+                # Users routing wins over a share filter saved in the editor, and follows the
+                # partner to its new id (a direction switch can change it)
+                has_routes = bool(routing.routed_user_ids(partner_id) or routing.routed_user_ids(new_id))
+                new_policy, _ = routing.apply_routes_to_policy(
+                    new_policy, own["uid"], new_id, has_routes, previous_id=partner_id
+                )
+                if new_id != partner_id:
+                    routing.rename_partner_routes(partner_id, new_id)
                 active = fp.apply_policy(client, new_policy, previous, logger, own_uid=own["uid"])
+                _commit_routes(None, strict=True, client=client, previous=previous, own_uid=own["uid"])
             except fp.PartnerError as e:
+                db.session.rollback()
                 if renamed is not None and e.undo_safe:
                     try:
                         client.rename_ca(renamed, renamed.get("nickname"))
@@ -973,7 +1009,36 @@ def update_partner(partner_id):
             partner, _ = _partner_view(client, active, known, new_id)
     except fp.PartnerError as e:
         return _partner_error(e)
+    if new_id != partner_id:
+        _move_live_routes(partner_id, new_id)
     return jsonify(partner)
+
+
+def _move_live_routes(old_id, new_id):
+    """After a partner's id changed (its routes and route group now go by the new id's
+    token): moves its routed users' connected devices from the old route group key to the
+    new one, and tells the bridge. Best effort, like unbind_route/bind_route."""
+    try:
+        users = routing.routed_user_ids(new_id)
+    except Exception as e:  # noqa: BLE001 -- the change is saved; devices rebind on reconnect
+        db.session.rollback()
+        logger.warning(f"Federation Hub: couldn't read the routes of {new_id} to rebind its devices: {e}")
+        users = []
+    if users:
+        routing.unbind_route(users, old_id)
+        routing.bind_route(users, new_id)
+    _notify_bridge_routes_changed()
+
+
+def _notify_bridge_routes_changed():
+    """Asks the bridge to drop its cached routes now, so it doesn't keep tagging or delivering
+    by the old ones for up to a minute. Never raises."""
+    from raven import fedhub_bridge_control
+
+    try:
+        fedhub_bridge_control.notify_routes_changed(app.config)
+    except Exception as e:  # noqa: BLE001 -- the bridge catches up when its caches expire
+        logger.warning(f"Federation Hub: couldn't tell the bridge the user routes changed: {e}")
 
 
 @federation_hub_api.route("/api/fedhub/partners/<path:partner_id>", methods=["DELETE"])
@@ -990,6 +1055,8 @@ def delete_partner(partner_id):
             # Policy first, CA second (G11): deleting a CA that's still in the active policy
             # leaves dangling nodes, and deleting it restarts the hub's v2 server anyway
             fp.apply_policy(client, new_policy, previous, logger, own_uid=own["uid"])
+            # The partner's nodes and rules are gone, so its routes are just dropped
+            _drop_routes(partner_id)
 
             body = {"success": True, "id": partner_id, "ca_removed": False}
             unlinked = fp.unlinked_outgoing(new_policy)
@@ -1044,6 +1111,248 @@ def delete_partner(partner_id):
     return jsonify(body)
 
 
+# --- Users routing: local users routed to chosen partners (raven/fedhub_routing.py) ----------
+
+
+def _commit_routes(stage, strict=False, client=None, previous=None, own_uid=None):
+    """Runs ``stage`` (staging route changes) and commits.
+
+    Not ``strict``: a failure is only logged (cleanup after a change that already happened).
+    ``strict``: a failure raises, after putting back ``previous`` -- the policy the hub had
+    before -- when given, so the hub and the database still agree."""
+    try:
+        if stage is not None:
+            stage()
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Federation Hub: couldn't save user routes: {e}")
+        logger.debug(traceback.format_exc())
+        if not strict:
+            return
+        if previous is not None:
+            try:
+                fp.apply_policy(client, previous, None, logger, own_uid=own_uid, enforce_routes=False)
+            except fp.PartnerError as restore:
+                logger.error(f"Federation Hub: couldn't put the previous policy back: {restore.message}")
+                raise fp.PartnerError(
+                    "routes_not_saved",
+                    gettext(
+                        "The user routes couldn't be saved and Federation Hub may already be using "
+                        "the new ones. Open Federation Hub > Users routing and save this server's "
+                        "users again, or use Repair"
+                    ),
+                    500,
+                ).with_undo(False) from e
+        raise fp.PartnerError(
+            "routes_not_saved", gettext("The user routes couldn't be saved. Nothing was changed"), 500
+        ) from e
+
+
+def _drop_routes(partner_id):
+    """Forgets a partner's routes and route group (after the partner left the policy), and
+    unbinds its routed users' connected devices: the same id, added again later, has the
+    same route token."""
+    try:
+        dropped = routing.routed_user_ids(partner_id)
+    except Exception:  # noqa: BLE001 -- _commit_routes logs the same failure
+        db.session.rollback()
+        dropped = []
+    _commit_routes(lambda: routing.delete_partner_routes(partner_id))
+    routing.unbind_route(dropped, partner_id)
+    if dropped:
+        _notify_bridge_routes_changed()
+
+
+def _routable_users_query():
+    """Local accounts that can be routed: not the federation service account, and not the
+    accounts federated users are filed under (they have a federated device)."""
+    import sqlalchemy
+
+    from raven.models.EUD import EUD
+    from raven.models.user import User
+
+    query = db.session.query(User)
+    system = app.config.get("RAVEN_FEDHUB_FEDERATE_USERNAME")
+    if system:
+        query = query.filter(User.username != system)
+    federated = sqlalchemy.exists().where(EUD.user_id == User.id, EUD.federated_from.isnot(None))
+    return query.filter(~federated).order_by(User.username)
+
+
+def _user_routes_body(partners):
+    """GET /api/fedhub/user_routes's body for the partners in the active policy."""
+    routes = routing.routes_by_user()
+    users = [
+        {
+            "id": user.id,
+            "username": user.username,
+            "active": bool(user.active),
+            "partners": routes.get(user.id, []),
+        }
+        for user in _routable_users_query().all()
+    ]
+    known = {p["id"] for p in partners}
+    orphans = sorted({pid for pids in routes.values() for pid in pids if pid not in known})
+    return {
+        "partners": [
+            {
+                "id": p["id"],
+                "name": p.get("name"),
+                "enabled": bool(p.get("enabled")),
+                "status": p.get("status"),
+                "kind": p.get("kind"),
+                "share": p.get("share"),
+                "receive": p.get("receive"),
+            }
+            for p in partners
+        ],
+        "users": users,
+        "orphans": orphans,
+    }
+
+
+def _policy_partners(client, policy, known):
+    own = fp.own_ca(known)
+    partners, _, _ = fp.build_partners(
+        policy or {},
+        own["uid"] if own else None,
+        known,
+        _optional(client.connections, []),
+        _optional(client.metrics, {}),
+        _bridge_uid(),
+    )
+    return partners
+
+
+@federation_hub_api.route("/api/fedhub/user_routes")
+@admin_view("federation_hub")
+def get_user_routes():
+    client = _client()
+    error = None
+    try:
+        known = client.known_cas()
+        policy = client.active_policy()
+        partners = _policy_partners(client, policy, known)
+    except fp.PartnerError as e:
+        # Users and their routes still show; every route reads as an orphan until the hub answers
+        error, partners = e.message, None
+    body = _user_routes_body(partners or [])
+    if error is not None:
+        body["orphans"] = []
+        body["error"] = error
+    return jsonify(body)
+
+
+def _requested_user_ids(data):
+    ids = data.get("user_ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list) or any(isinstance(i, bool) or not isinstance(i, int) for i in ids):
+        raise fp.PartnerError(
+            "invalid_request", gettext("Send the routed users as {\"user_ids\": [user id, ...]}")
+        )
+    ids = sorted(set(ids))
+    if ids:
+        from raven.models.user import User
+
+        allowed = {
+            uid
+            for (uid,) in _routable_users_query()
+            .filter(User.id.in_(ids))
+            .with_entities(User.id)
+        }
+        unknown = [i for i in ids if i not in allowed]
+        if unknown:
+            raise fp.PartnerError(
+                "unknown_user",
+                gettext("These users can't be routed: %(ids)s", ids=", ".join(str(i) for i in unknown)),
+                400,
+                user_ids=unknown,
+            )
+    return ids
+
+
+def release_unrouted_partners(partner_ids):
+    """Puts back the share filter of partners whose last routed user was deleted (see
+    fedhub_routing.forget_user; the routes are already gone from the database). Never raises:
+    with the hub down it's logged, and the partner shows the filter_not_all_groups problem
+    until an admin changes its routing or share setting."""
+    if not partner_ids:
+        return
+    try:
+        client = _client()
+        with fp.policy_lock():
+            known = client.known_cas()
+            own = _require_own(known)
+            previous = _require_policy(client)
+            # The routes as they are now (someone may have routed users to them since); with no
+            # routes left anywhere this also lifts the block on routed users' traffic
+            policy, changed = routing.enforce_current(previous, own["uid"])
+            if changed:
+                fp.apply_policy(client, policy, previous, logger, own_uid=own["uid"])
+    except Exception as e:  # noqa: BLE001 -- the user is deleted whatever the hub says
+        message = e.message if isinstance(e, fp.PartnerError) else str(e)
+        logger.error(
+            f"Federation Hub: couldn't put back the share setting of {', '.join(partner_ids)} "
+            f"after its last routed user was deleted: {message}"
+        )
+        logger.debug(traceback.format_exc())
+
+
+@federation_hub_api.route("/api/fedhub/user_routes/<path:partner_id>", methods=["PUT"])
+@roles_required("administrator")
+def update_user_routes(partner_id):
+    client = _client()
+    removed = added = []
+    try:
+        user_ids = _requested_user_ids(request.get_json(silent=True))
+        with fp.policy_lock():
+            before = set(routing.routed_user_ids(partner_id))
+            removed = sorted(before - set(user_ids))
+            added = sorted(set(user_ids) - before)
+            known = client.known_cas()
+            own = _require_own(known)
+            previous = _require_policy(client)
+            if fp.find_entry(previous, own["uid"], partner_id) is None:
+                if user_ids:
+                    raise fp.PartnerError(
+                        "not_found", gettext("That partner isn't in the active federation policy"), 404
+                    )
+                # An orphan (the partner was removed outside Raven): just forget its routes
+                _commit_routes(lambda: routing.delete_partner_routes(partner_id), strict=True)
+                active = previous
+            else:
+                try:
+                    new_policy, changed = routing.apply_routes_to_policy(
+                        previous, own["uid"], partner_id, bool(user_ids)
+                    )
+                    routing.set_partner_routes(partner_id, user_ids)
+                    active = (
+                        fp.apply_policy(client, new_policy, previous, logger, own_uid=own["uid"])
+                        if changed
+                        else previous
+                    )
+                except fp.PartnerError:
+                    db.session.rollback()
+                    raise
+                _commit_routes(
+                    None,
+                    strict=True,
+                    client=client,
+                    previous=previous if changed else None,
+                    own_uid=own["uid"],
+                )
+            body = _user_routes_body(_policy_partners(client, active, known))
+    except fp.PartnerError as e:
+        db.session.rollback()
+        return _partner_error(e)
+    # Users taken off stop getting the partner's data now, and users added start getting it
+    # now, not at their devices' next reconnect
+    routing.unbind_route(removed, partner_id)
+    routing.bind_route(added, partner_id)
+    _notify_bridge_routes_changed()
+    return jsonify(body)
+
+
 @federation_hub_api.route("/api/fedhub/partners/<path:partner_id>/check")
 @roles_required("administrator")
 def check_partner(partner_id):
@@ -1064,9 +1373,25 @@ def check_partner(partner_id):
             resolver=fp.resolve,
             connector=fp.tcp_connect,
         )
+        if routing.ROUTING_DRIFT in partner["problems"]:
+            checks.append(_routing_drift_check())
     except fp.PartnerError as e:
         return _partner_error(e)
     return jsonify(checks)
+
+
+def _routing_drift_check():
+    return {
+        "code": routing.ROUTING_DRIFT,
+        "ok": False,
+        "level": "warning",
+        "title": gettext("Users routing is applied"),
+        "detail": gettext(
+            "This server's share setting was changed outside Users routing (for example in the "
+            "Federation Hub's own console), so routed users' data may go to the wrong servers"
+        ),
+        "fix": gettext("Open Users routing and save this server's users again, or use Repair"),
+    }
 
 
 @federation_hub_api.route("/api/fedhub/partners/<path:partner_id>/reconnect", methods=["POST"])
@@ -1263,7 +1588,9 @@ def repair_policy():
             own = _require_own(known)
             previous, policy = fp.policy_to_change(client)
             new_policy, added = fp.ensure_own_node(policy, own)
-            if not added:
+            # Also puts back share rules edited outside Raven (the routing_not_applied problem)
+            new_policy, rerouted = routing.enforce_current(new_policy, own["uid"])
+            if not added and not rerouted:
                 return jsonify({"success": True, "changed": False})
             fp.apply_policy(client, new_policy, previous, logger, own_uid=own["uid"])
     except fp.PartnerError as e:
@@ -1336,6 +1663,9 @@ def get_known_groups(node_id):
                 gettext("list known groups"),
             )
             for group in found or []:
+                # Route tokens are Raven's own plumbing (Users routing), not groups to pick
+                if routing.is_route_token(group if isinstance(group, str) else (group or {}).get("name")):
+                    continue
                 if group not in groups:
                     groups.append(group)
     except fp.PartnerError as e:

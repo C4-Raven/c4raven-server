@@ -615,7 +615,6 @@ def create_app(cli=True):
 
 def create_default_groups(app):
     from raven.models.Group import Group, GroupTypeEnum
-    from raven.models.GroupUser import GroupUser
     from raven.models.user import User
 
     config = app.config
@@ -633,24 +632,18 @@ def create_default_groups(app):
                 db.session.commit()
                 logger.info("Created the __ANON__ group")
 
+        # Every install, federating or not: a server that once federated loses the group too
+        remove_federate_group(app)
+
         if not config.get("RAVEN_FEDHUB_FEDERATE_ENABLE"):
             return
 
-        group_name = config["RAVEN_FEDHUB_FEDERATE_GROUP"]
-        group = db.session.execute(select(Group).filter_by(name=group_name)).scalar_one_or_none()
-        if group is None:
-            group = Group()
-            group.name = group_name
-            group.type = GroupTypeEnum.SYSTEM
-            group.bitpos = group.get_next_bitpos()
-            db.session.add(group)
-            db.session.commit()
-            logger.info(f"Created the {group_name} group")
-
+        # Inbound federated CoT is attributed to this switched-off account (it needs a user id);
+        # it's in no group, and cot_parser only delivers its events to a route group
         username = config["RAVEN_FEDHUB_FEDERATE_USERNAME"]
         user = db.session.execute(select(User).filter_by(username=username)).scalar_one_or_none()
         if user is None:
-            user = app.security.datastore.create_user(
+            app.security.datastore.create_user(
                 username=username,
                 password=hash_password(secrets.token_urlsafe(32)),
                 active=False,
@@ -658,13 +651,53 @@ def create_default_groups(app):
             db.session.commit()
             logger.info(f"Created the {username} user")
 
-        membership = db.session.execute(
-            select(GroupUser).filter_by(user_id=user.id, group_id=group.id, direction=Group.IN)
+
+# The old Federation Hub group's default name (RAVEN_FEDHUB_FEDERATE_GROUP, now ignored)
+LEGACY_FEDERATE_GROUP = "Fed group"
+
+
+def remove_federate_group(app):
+    """Deletes the old Federation Hub group ("Fed group", or RAVEN_FEDHUB_FEDERATE_GROUP if it
+    was renamed) and its memberships, mission and data package links. Users routing
+    (raven/fedhub_routing.py) replaced it: its members are no longer federated until an admin
+    routes them. Only a SYSTEM group of that name goes, never __ANON__ or a route group.
+    Idempotent, runs inside an app context, and never raises: a failure is logged and rolled
+    back so startup carries on."""
+    from sqlalchemy import delete
+
+    from raven.fedhub_routing import is_route_token
+    from raven.models.DataPackageGroup import DataPackageGroup
+    from raven.models.Group import Group, GroupTypeEnum
+    from raven.models.GroupMission import GroupMission
+    from raven.models.GroupUser import GroupUser
+
+    name = app.config.get("RAVEN_FEDHUB_FEDERATE_GROUP") or LEGACY_FEDERATE_GROUP
+    if not isinstance(name, str) or name == "__ANON__" or is_route_token(name):
+        return False
+    try:
+        group = db.session.execute(
+            select(Group).where(Group.name == name, Group.type == GroupTypeEnum.SYSTEM.value)
         ).scalar_one_or_none()
-        if membership is None:
-            db.session.add(GroupUser(user_id=user.id, group_id=group.id, direction=Group.IN))
-            db.session.commit()
-            logger.info(f"Added {username} to {group_name}")
+        if group is None:
+            return False
+        group_id = group.id
+        db.session.execute(delete(GroupUser).where(GroupUser.group_id == group_id))
+        db.session.execute(delete(GroupMission).where(GroupMission.group_id == group_id))
+        db.session.execute(delete(DataPackageGroup).where(DataPackageGroup.group_id == group_id))
+        db.session.execute(delete(Group).where(Group.id == group_id))
+        db.session.commit()
+        logger.warning(
+            f"Removed the old Federation Hub group '{name}': Users routing replaces it. Nothing is "
+            "federated until an administrator routes users on Federation Hub > Users routing"
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 -- must never stop startup
+        try:
+            db.session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.error(f"Couldn't remove the old Federation Hub group '{name}': {e}")
+        return False
 
 
 def load_bundled_icons(path=BUNDLED_ICONSETS_PATH) -> int:

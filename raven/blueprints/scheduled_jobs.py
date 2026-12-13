@@ -171,7 +171,12 @@ def reconcile_eud_status():
 
         for eud in stale:
             try:
-                socketio.emit("eud", eud.to_json(), namespace="/socket.io")
+                from raven.federation_visibility import emit_kwargs
+
+                # A partner's device: web administrators only (raven.federation_visibility)
+                socketio.emit(
+                    "eud", eud.to_json(), namespace="/socket.io", **emit_kwargs(bool(eud.federated_from))
+                )
             except Exception as e:
                 logger.warning(f"Failed to send the status of {eud.uid}: {e}")
 

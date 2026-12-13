@@ -3,6 +3,8 @@
 Memberships are GroupUser rows, one per direction: IN means the user may send into the group,
 OUT means they receive from it. Pairwise groups ("Link: alice and bob") are created and removed
 only by the visibility diagram; the ordinary group routes hide them and refuse to touch them.
+So are Federation Hub route groups ("raven-route-..."), managed by the Federation Hub page's
+"Users routing" tab (raven/fedhub_routing.py).
 The policy logic shared with user creation and the expiry job lives in raven/group_policy.py.
 """
 
@@ -22,6 +24,7 @@ from raven.admin_view import admin_view
 from raven.audit import record_audit_event
 from raven.blueprints.raven_api.api import paginate, search
 from raven.extensions import db, ldap_manager, logger
+from raven.fedhub_routing import ROUTE_PREFIX, is_route_token
 from raven.group_policy import (
     AUDIT_CATEGORY,
     MAX_MEMBERSHIP_DAYS,
@@ -94,6 +97,20 @@ def _find_group(name):
 def _is_pairwise(name) -> bool:
     return isinstance(name, str) and (
         name.startswith(PAIRWISE_PREFIX) or html.unescape(name).startswith(PAIRWISE_PREFIX)
+    )
+
+
+def _is_route_group(name) -> bool:
+    """A Federation Hub route group (raven/fedhub_routing.py): hidden here, never edited here."""
+    return isinstance(name, str) and (is_route_token(name) or is_route_token(html.unescape(name)))
+
+
+def _route_refusal():
+    return _error(
+        gettext(
+            "This group is managed by Federation Hub user routing -- change who is routed on the "
+            "Federation Hub page instead"
+        )
     )
 
 
@@ -272,7 +289,10 @@ def _group_json(group: Group, full: bool) -> dict:
 
 
 def _not_pairwise():
-    return ~Group.name.startswith(PAIRWISE_PREFIX, autoescape=True)
+    """Groups the ordinary group routes show: not the pairwise links, nor route groups."""
+    return ~Group.name.startswith(PAIRWISE_PREFIX, autoescape=True) & ~Group.name.startswith(
+        ROUTE_PREFIX, autoescape=True
+    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -412,6 +432,8 @@ def remove_user_from_group():
     username = bleach.clean(username)
     direction = bleach.clean(direction)
 
+    if _is_route_group(group_name):
+        return _route_refusal()
     if _is_pairwise(group_name):
         return _pairwise_refusal_remove()
     if _is_protected(username):
@@ -489,6 +511,8 @@ def update_group_member():
     group_name = str(raw_group_name)
     if "access" not in data and "expires_at" not in data:
         return _error(gettext("Nothing to change: provide access and/or expires_at"))
+    if _is_route_group(group_name):
+        return _route_refusal()
     if _is_pairwise(group_name):
         return _pairwise_refusal(gettext("changing it"))
     if _is_protected(username):
@@ -591,6 +615,8 @@ def add_group():
         return _error(gettext("Missing name"))
     if name.startswith(PAIRWISE_PREFIX) or _is_pairwise(str(raw_name).strip()):
         return _error(gettext("Group names starting with %(prefix)s are reserved", prefix=PAIRWISE_PREFIX))
+    if _is_route_group(name) or _is_route_group(str(raw_name).strip()):
+        return _error(gettext("Group names starting with %(prefix)s are reserved", prefix=ROUTE_PREFIX))
     description = data.get("description")
     description = bleach.clean(str(description)) if description else None
 
@@ -641,11 +667,15 @@ def update_group_policy():
     if not group_name:
         return _error(gettext("Missing group name"))
     group_name = str(group_name)
+    if _is_route_group(group_name):
+        return _route_refusal()
     if _is_pairwise(group_name):
         return _pairwise_refusal(gettext("changing it"))
     group = _find_group(group_name)
     if group is None:
         return _error(gettext("No such group: %(group_name)s", group_name=bleach.clean(group_name)), 404)
+    if _is_route_group(group.name):
+        return _route_refusal()
     if _is_pairwise(group.name):
         return _pairwise_refusal(gettext("changing it"))
 
@@ -694,6 +724,8 @@ def apply_group_auto_join():
     if not group_name:
         return _error(gettext("Missing group name"))
     group_name = str(group_name)
+    if _is_route_group(group_name):
+        return _route_refusal()
     if _is_pairwise(group_name):
         return _pairwise_refusal(gettext("changing it"))
     group = _find_group(group_name)
@@ -752,11 +784,15 @@ def add_user_to_group():
     if access is None:
         return _error(gettext("Direction must be IN, OUT or BOTH"))
     group_name = str(group_name)
+    if _is_route_group(group_name):
+        return _route_refusal()
     if _is_pairwise(group_name):
         return _pairwise_refusal(gettext("changing it"))
     group = _find_group(group_name)
     if group is None:
         return _error(gettext("Group %(group_name)s does not exist", group_name=bleach.clean(group_name)))
+    if _is_route_group(group.name):
+        return _route_refusal()
     if _is_pairwise(group.name):
         return _pairwise_refusal(gettext("changing it"))
     if group.locked:
@@ -802,6 +838,8 @@ def delete_group():
         return _error(gettext("Missing group name"))
     if bleach.clean(group_name) == "__ANON__" or group_name == "__ANON__":
         return _error(gettext("The __ANON__ group cannot be deleted"))
+    if _is_route_group(group_name):
+        return _route_refusal()
     if _is_pairwise(group_name):
         return _error(
             gettext(

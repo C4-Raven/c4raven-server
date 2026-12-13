@@ -124,8 +124,19 @@ def _readers_where(query, read_groups):
         )
         return query.where(EUD.user_id.in_(readers))
     # __ANON__: devices whose user has no OUT memberships at all, and plain TCP devices
-    with_groups = select(GroupUser.user_id).where(GroupUser.direction == Group.OUT)
+    with_groups = select(GroupUser.user_id).where(GroupUser.direction == Group.OUT, _not_route_group())
     return query.where(or_(EUD.user_id.is_(None), EUD.user_id.not_in(with_groups)))
+
+
+def _not_route_group():
+    """GroupUser rows whose group isn't a Federation Hub route group (raven/fedhub_routing.py):
+    those don't count as a user's own groups, so a user in nothing else still reads __ANON__."""
+    from raven.fedhub_routing import ROUTE_PREFIX
+    from raven.models.Group import Group
+    from raven.models.GroupUser import GroupUser
+
+    route_groups = select(Group.id).where(Group.name.startswith(ROUTE_PREFIX, autoescape=True))
+    return GroupUser.group_id.not_in(route_groups)
 
 
 def _user_reads(session, user_id, read_groups):
@@ -156,10 +167,46 @@ def _user_reads(session, user_id, read_groups):
         session.execute(
             select(func.count())
             .select_from(GroupUser)
-            .where(GroupUser.user_id == user_id, GroupUser.direction == Group.OUT)
+            .where(GroupUser.user_id == user_id, GroupUser.direction == Group.OUT, _not_route_group())
         ).scalar()
         == 0
     )
+
+
+def _in_route_group(session, route_group, user_id):
+    from raven.models.Group import Group
+    from raven.models.GroupUser import GroupUser
+
+    return (
+        session.execute(
+            select(GroupUser.user_id)
+            .join(Group, Group.id == GroupUser.group_id)
+            .where(
+                Group.name == route_group,
+                GroupUser.user_id == user_id,
+                GroupUser.direction == Group.OUT,
+                GroupUser.enabled.is_(True),
+            )
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def routed_recipient(session, route_group, field, key):
+    """The uid of the device whose ``field`` ("uid" or "callsign") is ``key``, if it belongs to
+    a user in Federation Hub route group ``route_group`` (raven/fedhub_routing.py); else None.
+    The device is looked up the way _addressing does (first match; callsigns are unique in
+    euds), so live and offline delivery agree. Live delivery goes to this uid's ``dms`` key, not
+    the callsign's: several connected devices can share a callsign queue, and only this one
+    was checked."""
+    from raven.models.EUD import EUD
+
+    column = EUD.callsign if field == "callsign" else EUD.uid
+    eud = session.execute(select(EUD).where(column == key)).scalars().first()
+    if eud is None or not eud.user_id or eud.federated_from:
+        return None
+    return eud.uid if _in_route_group(session, route_group, eud.user_id) else None
 
 
 def _team_chat_recipients(session, chatroom, sender_uid, read_groups):
@@ -214,17 +261,30 @@ def _addressing(session, event, sender_uid, user_id=None, target_groups=None):
     return [eud for uid, eud in recipients.items() if uid != sender_uid], read_groups
 
 
-def queue_offline_chat(session, event, sender_uid, user_id=None, now=None, target_groups=None):
+def queue_offline_chat(
+    session, event, sender_uid, user_id=None, now=None, target_groups=None, route_group=None, federated=False
+):
     """Stores a copy of a GeoChat event for each addressed device, connected or not (see the
-    module docstring). Returns the number of rows queued. Never raises."""
+    module docstring). ``route_group``: a federated event from a partner this server routes
+    users to; it's queued only for that route group's members (team chat reads that group,
+    <dest> recipients must be in it, see routed_recipient). A ``federated`` event without a
+    route group is queued for nobody. Returns the number of rows queued. Never raises."""
     from raven.models.OfflineChatMessage import OfflineChatMessage
 
     try:
         message_uid = event.attrs.get("uid")
         if not message_uid or not sender_uid:
             return 0
+        if route_group:
+            target_groups = [route_group]
+        elif federated:
+            return 0
 
         recipients, read_groups = _addressing(session, event, sender_uid, user_id, target_groups)
+        if route_group and read_groups is None:
+            recipients = [
+                eud for eud in recipients if eud.user_id and _in_route_group(session, route_group, eud.user_id)
+            ]
         recipients = [
             eud
             for eud in recipients

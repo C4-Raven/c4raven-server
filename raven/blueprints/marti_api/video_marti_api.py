@@ -19,6 +19,7 @@ from flask_babel import gettext
 from sqlalchemy import select
 
 from raven.blueprints.marti_api.marti_api import verify_client_cert
+from raven import federation_visibility
 from raven.extensions import db, logger
 from raven.forms.MediaMTXPathConfig import MediaMTXPathConfig
 from raven.models.VideoRecording import VideoRecording
@@ -137,7 +138,10 @@ def get_vcm():
         hostname = _hostname()
         itak = "iTAK" in (request.headers.get("User-Agent") or "")
         feeds = []
-        for stream in db.session.execute(select(VideoStream)).scalars():
+        # Unauthenticated callers get no partner's feeds (raven.federation_visibility)
+        visibility = federation_visibility.for_request()
+        query = visibility.apply(select(VideoStream), visibility.video_clause())
+        for stream in db.session.execute(query).scalars():
             if not stream.xml:
                 continue
             feed = fromstring(stream.xml)
@@ -185,7 +189,8 @@ def get_videos():
     if user is None:
         return _error(gettext("User %(username)s not found", username=username), 401)
 
-    streams = db.session.execute(select(VideoStream)).scalars()
+    visibility = federation_visibility.for_request()
+    streams = db.session.execute(visibility.apply(select(VideoStream), visibility.video_clause())).scalars()
     return jsonify({"videoConnections": [stream.to_marti_json(user) for stream in streams]})
 
 

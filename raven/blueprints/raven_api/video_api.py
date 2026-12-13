@@ -15,6 +15,7 @@ from flask_babel import gettext
 from flask_security import auth_required, current_user
 
 from raven.blueprints.raven_api.api import paginate, search
+from raven import federation_visibility
 from raven.extensions import db, logger
 from raven.group_isolation import is_admin
 from raven.models.VideoRecording import VideoRecording
@@ -75,6 +76,8 @@ def get_video_streams():
 
         return tak_video.api_list()
     query = db.session.query(VideoStream)
+    visibility = federation_visibility.for_request()
+    query = visibility.apply(query, visibility.video_clause())
     for field in ("username", "protocol", "path", "uid"):
         query = search(query, VideoStream, field)
     return paginate(query, VideoStream)

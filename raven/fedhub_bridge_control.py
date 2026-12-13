@@ -75,6 +75,42 @@ def request_restart(cfg, requested_by: str | None = None) -> bool:
         conn.close()
 
 
+# Called (no arguments) in the bridge when the web API says the user routes changed
+# (raven/fedhub_routing.py), so the bridge drops its cached routes at once
+_routes_changed_listeners = []
+
+
+def on_routes_changed(listener) -> None:
+    """Registers a bridge-side callback for a "routes_changed" message."""
+    _routes_changed_listeners.append(listener)
+
+
+def notify_routes_changed(cfg) -> bool:
+    """Tells the bridge that the user routes changed. False when no bridge is listening (it
+    reads the routes afresh when it starts anyway)."""
+    conn = _connection(cfg)
+    try:
+        channel = conn.channel()
+        if declare(channel) == 0:
+            return False
+        channel.basic_publish(
+            exchange="",
+            routing_key=CONTROL_QUEUE,
+            body=json.dumps({"action": "routes_changed", "at": time.time()}),
+        )
+        return True
+    finally:
+        conn.close()
+
+
+def _routes_changed() -> None:
+    for listener in list(_routes_changed_listeners):
+        try:
+            listener()
+        except Exception:
+            log.error("Federation Hub bridge: dropping the cached routes failed: %s", traceback.format_exc())
+
+
 def restart_trigger_path() -> str | None:
     """The file fedhub_bridge-restart.path watches, or None when that unit isn't installed and
     active. Read-only and unprivileged."""
@@ -120,6 +156,9 @@ def run_control_loop(cfg, exit_fn=os._exit):
                 try:
                     message = json.loads(body)
                 except ValueError:
+                    continue
+                if message.get("action") == "routes_changed":
+                    _routes_changed()
                     continue
                 if message.get("action") == "restart":
                     log.warning(

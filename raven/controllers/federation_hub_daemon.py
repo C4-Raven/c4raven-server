@@ -1,10 +1,21 @@
 """Standalone Federation Hub bridge daemon.
 
 Bridges Raven's local CoT bus (RabbitMQ `groups` exchange) to Federation
-Hub's FIG protocol (gRPC over mTLS on the broker's v2 port), so members of
-RAVEN_FEDHUB_FEDERATE_GROUP are visible across whatever Federation Hub
-already has federated. Federation Hub only relays what a federate actually
-hands it -- this is the piece that does that handing-off.
+Hub's FIG protocol (gRPC over mTLS on the broker's v2 port). Federation Hub
+only relays what a federate actually hands it -- this is the piece that does
+that handing-off.
+
+Users routing (raven/fedhub_routing.py, the Federation Hub page's "Users
+routing" tab) is the only thing that federates, and every path fails closed:
+* Out: only events from users routed to at least one partner are sent, once
+  each, tagged with their partners' route tokens. Anything else (unrouted
+  users, node/web events, unknown senders, a failed route lookup) is dropped.
+* In: an event is delivered only if it can be traced to a partner that has
+  routed users here, and then only to that partner's route group (its routed
+  users). Events from unrouted or unidentifiable partners are dropped before
+  anything is stored. A partner with no routed users shares nothing either way.
+The old "Fed group" (RAVEN_FEDHUB_FEDERATE_GROUP) is gone: raven.app removes
+it at startup and the setting is ignored.
 
 Deliberately its OWN systemd service / OS process (like cot_parser and
 eud_handler already are), never imported by or run inside the main `raven`
@@ -51,6 +62,7 @@ from flask import Flask
 from raven.defaultconfig import DefaultConfig
 from raven.extensions import db, logger
 from raven import fedhub_names
+from raven.fedhub_routing import ROUTED_MARKER, is_partner_token, is_route_token, route_token
 from raven.functions import datetime_from_iso8601_string, iso8601_string_from_datetime
 from raven.proto.federation import fig_pb2, fig_pb2_grpc
 
@@ -109,25 +121,25 @@ _ROUND_TRIP_PRUNE_ABOVE = 4096
 # still lists this bridge's connection, and reconnects after this many misses in a row.
 WATCHDOG_INTERVAL_SECONDS = 60
 
-# Inbound federateGroups (see _allowed_target_groups): how long the set of local group
-# names is cached, and how often the same partner/group refusal is logged
+# How long the set of local group names (which route groups exist, see _route_groups) is cached
 _LOCAL_GROUPS_CACHE_SECONDS = 30
-_REJECTED_GROUP_LOG_SECONDS = 600
 
-
-def is_local_only_group(name: str) -> bool:
-    """Groups a federated partner may never route into: __ANON__ (every local user's default)
-    and the "Who Can See Whom" pairwise links ("Link: a and b", legacy "__uv__a__b"), which
-    connect two local users and nobody else."""
-    from raven.group_policy import LEGACY_PAIRWISE_PREFIX, PAIRWISE_PREFIX
-
-    return (
-        not isinstance(name, str)
-        or not name
-        or name == "__ANON__"
-        or name.startswith(PAIRWISE_PREFIX)
-        or name.startswith(LEGACY_PAIRWISE_PREFIX)
-    )
+# Per-user routing (raven/fedhub_routing.py): how long a sender's routed partners are cached
+# (see _route_tokens), how long the hub's "which partner is this server id" answer is
+# reused after a success / failure (see _source_partner), and how often a failed lookup or
+# an event that can't be put down to a partner is logged
+_ROUTES_CACHE_SECONDS = 10
+_ROUTES_CACHE_MAX = 4096
+_PARTNER_IDS_CACHE_SECONDS = 60
+_PARTNER_IDS_FAILURE_SECONDS = 30
+_ROUTING_LOG_SECONDS = 600
+# After a failed database read, the last good answer (user routes, local groups) is used for
+# at most this long after it was read; then routing fails closed (nothing sent, inbound dropped)
+_ROUTING_STALE_SECONDS = 60
+# A provenance id the cached partner ids don't know makes the bridge ask the hub again (a
+# partner that just reconnected has a new full id), but not more often than this: provenance
+# is set by the sender, so made-up ids mustn't turn into a flood of hub requests
+_PARTNER_IDS_MIN_REFRESH_SECONDS = 15
 
 
 WATCHDOG_MISSES_BEFORE_RECONNECT = 2
@@ -352,10 +364,14 @@ _DM_MARKER = "RAWDM:"
 
 
 class FigFederateClient:
+    # Guards the per-user routing caches (see _route_tokens, _source_partner), which the
+    # outbound, DM and inbound threads all use. On the class so that a client built without
+    # __init__ (the tests) has one too; the caches themselves are made on first use.
+    _routing_lock = threading.Lock()
+
     def __init__(self, context):
         self.context = context
         cfg = context.app.config
-        self.group_name = cfg.get("RAVEN_FEDHUB_FEDERATE_GROUP")
         self.self_uid = cfg.get("RAVEN_FEDHUB_FEDERATE_UID")
         # What this bridge last injected from the hub, and what it last sent
         # to the hub, per CoT uid (see _RoundTripLog). _sent is how
@@ -383,10 +399,9 @@ class FigFederateClient:
         self._known_remote_members = {}
         self._known_remote_members_lock = threading.Lock()
 
-        # See _allowed_target_groups
+        # See _local_group_names
         self._local_groups = None
         self._local_groups_at = 0.0
-        self._rejected_group_logged = {}
 
         # Incoming federated CoT is attributed to this system account so it
         # flows through cot_parser's normal per-user group lookup (which is
@@ -529,11 +544,9 @@ class FigFederateClient:
                 channel.queue_declare(queue="fedhub_federate", exclusive=True)
                 # `groups` is a topic exchange (routing keys are
                 # "<group name>.OUT"/".IN"), so a single "*.OUT" binding
-                # dynamically covers every group's outbound traffic -- not
-                # just RAVEN_FEDHUB_FEDERATE_GROUP -- with no per-group
-                # bindings to add or refresh as groups come and go. Whatever
-                # group a federated user is actually assigned to on this
-                # server now gets bridged, not only the one fixed group.
+                # dynamically covers every group's outbound traffic with no
+                # per-group bindings to add or refresh as groups come and go.
+                # _on_outbound_message then keeps only routed users' events.
                 channel.queue_bind(exchange="groups", queue="fedhub_federate", routing_key="*.OUT")
 
                 def on_message(ch, method, properties, body):
@@ -544,18 +557,13 @@ class FigFederateClient:
                     routing_key = method.routing_key or ""
                     if not routing_key.endswith(".OUT"):
                         return
-                    group_name = routing_key[: -len(".OUT")]
-                    # __ANON__ is every new user's automatic default (see
-                    # _add_to_anon_group) -- federating it would silently
-                    # send every local user's default traffic to every
-                    # federated peer. Only groups an admin actually assigned
-                    # someone to are meant to cross servers.
-                    if group_name == "__ANON__":
-                        return
-                    self._on_outbound_message(message, group_name)
+                    # Only routed users' events are sent (_on_outbound_message drops the
+                    # rest), from whichever group cot_parser published them to, __ANON__
+                    # included: an admin chose to federate that user.
+                    self._on_outbound_message(message, routing_key[: -len(".OUT")])
 
                 channel.basic_consume(queue="fedhub_federate", on_message_callback=on_message, auto_ack=True)
-                logger.info("Federation Hub bridge bound to all groups (except __ANON__)")
+                logger.info("Federation Hub bridge bound to all groups (sends routed users' events only)")
                 channel.start_consuming()
             except BaseException:
                 logger.error(traceback.format_exc())
@@ -564,6 +572,20 @@ class FigFederateClient:
     def _on_outbound_message(self, message: dict, group_name: str):
         uid = message.get("uid")
         if not uid or uid == self.self_uid:
+            return
+        # A route group (one per partner with routed users, see raven/fedhub_routing.py) only
+        # ever carries what this bridge delivered into it from that partner. Its members are
+        # receive-only, so nothing local is published to it, and handing it back to the hub
+        # would echo the partner's own traffic.
+        if is_route_token(group_name):
+            return
+        # Users routing is the only way to federate: a sender that isn't routed to any partner
+        # (an unrouted user, a node or web event, an unknown uid, or a failed lookup) sends
+        # nothing.
+        # message["user_id"]: the account cot_parser published it as (route_cot), set only for
+        # a TLS-authenticated device or a logged-in web user
+        tokens = self._route_tokens(uid, message.get("user_id"))
+        if not tokens:
             return
 
         geo = cot_xml_to_geoevent(message.get("cot", ""))
@@ -574,8 +596,21 @@ class FigFederateClient:
             # We injected this event from the hub -- don't hand it back, on
             # any of the groups cot_parser publishes it to.
             return
+        # cot_parser publishes an event once per group its sender is in, so the same event
+        # comes through here once per group. Only the first copy is sent: a routed partner's
+        # share filter lets only its route token through and the hub strips every other name
+        # before delivering (FederationHubBrokerService.removeFilteredGroups), so every copy
+        # would reach it as the same [token] event.
+        if self._sent.seen(geo):
+            return
         self._sent.remember(geo)
-        self._outbound_queue.put(fig_pb2.FederatedEvent(event=geo, federateGroups=[group_name]))
+        # The group name rides along for information (the hub strips it for routed partners).
+        # ROUTED_MARKER is blocked by the share rule of every partner without routed users
+        # (fedhub_routing.enforce_routing), so routed users reach only their own partners.
+        groups = [] if group_name == "__ANON__" else [group_name]
+        groups += [t for t in tokens if t != group_name]
+        groups.append(ROUTED_MARKER)
+        self._outbound_queue.put(fig_pb2.FederatedEvent(event=geo, federateGroups=groups))
         logger.info(f"FEDHUB outbound: queued uid={uid} group='{group_name}'")
 
     # -- outbound: direct messages to a remote federated member -------------
@@ -634,6 +669,14 @@ class FigFederateClient:
         cot_xml = message.get("cot", "")
         if not uid or uid == self.self_uid or not cot_xml:
             return
+        # Direct messages pass the hub's group filters too: only a routed user's go out,
+        # tagged with its route tokens, so they reach members of its partners only. A user
+        # who isn't routed (or whose routes can't be read) can't message federated members.
+        # ROUTED_MARKER keeps them from partners without routed users.
+        tokens = self._route_tokens(uid, message.get("user_id"))
+        if not tokens:
+            logger.info(f"FEDHUB outbound: dropped DM from uid={uid} to '{routing_key}': sender isn't routed")
+            return
         # routing_key is which of this CoT's (possibly several -- a single
         # DM CoT can carry multiple <dest> tags, one publish per recipient
         # from cot_parser's side) destinations *this* delivery is for.
@@ -652,8 +695,263 @@ class FigFederateClient:
             staleTime=now_millis,
             other=_DM_MARKER + routing_key + "\x00" + cot_xml,
         )
-        self._outbound_queue.put(fig_pb2.FederatedEvent(event=geo, federateGroups=[self.group_name]))
+        groups = list(tokens) + [ROUTED_MARKER]
+        self._outbound_queue.put(fig_pb2.FederatedEvent(event=geo, federateGroups=groups))
         logger.info(f"FEDHUB outbound: queued DM from uid={uid} to '{routing_key}'")
+
+    # -- per-user routing (raven/fedhub_routing.py) --------------------------
+
+    def invalidate_routing_caches(self):
+        """Drops the cached user routes, the partner-id lookup's freshness (server ids learnt
+        so far are kept) and the local group list, so the next event reads them afresh. Called
+        when the web API says the routes changed (fedhub_bridge_control.notify_routes_changed)."""
+        with self._routing_lock:
+            self._routing_cache("_routes_by_uid").clear()
+            self._routing_cache("_partner_ids")["at"] = None
+            self._local_groups_at = 0.0
+
+    def _routing_cache(self, name):
+        """One of the routing caches (a dict), made on first use. Call with _routing_lock held."""
+        cache = self.__dict__.get(name)
+        if cache is None:
+            cache = self.__dict__[name] = {}
+        return cache
+
+    def _routing_log_due(self, key):
+        """Whether a routing message keyed ``key`` is due (at most every _ROUTING_LOG_SECONDS)."""
+        now = time.monotonic()
+        with self._routing_lock:
+            logged = self._routing_cache("_routing_logged")
+            if now - logged.get(key, -_ROUTING_LOG_SECONDS) < _ROUTING_LOG_SECONDS:
+                return False
+            if len(logged) > _ROUTES_CACHE_MAX:
+                logged.clear()
+            logged[key] = now
+            return True
+
+    def _query_routed_partner_ids(self, uid, user_id):
+        """The partner ids user ``user_id`` is routed to, if it owns EUD ``uid`` (euds.user_id
+        -> federation_user_routes). ``user_id`` is the account the event was published as,
+        which only a TLS-authenticated connection (or a logged-in web user) has: a device that
+        merely claims the uid -- a plain-TCP client, or a relay keeping a radio's owner --
+        doesn't make its events that owner's. Plain SQL: the daemon doesn't import every
+        model (see the imports at the top)."""
+        from sqlalchemy import text
+
+        with self.context:
+            try:
+                rows = db.session.execute(
+                    text(
+                        "SELECT DISTINCT r.partner_id FROM euds e "
+                        "JOIN federation_user_routes r ON r.user_id = e.user_id "
+                        "WHERE e.uid = :uid AND e.user_id = :user_id ORDER BY r.partner_id"
+                    ),
+                    {"uid": uid, "user_id": user_id},
+                ).scalars().all()
+            except Exception:
+                db.session.rollback()
+                raise
+        return list(rows)
+
+    def _route_tokens(self, uid, user_id=None):
+        """The route tokens to add to an outbound event from EUD ``uid`` published as account
+        ``user_id``: one per partner that user is routed to; none means the event isn't sent.
+        No ``user_id`` (an unauthenticated connection, a node or federated event) is never
+        sent. Cached for _ROUTES_CACHE_SECONDS per (uid, user). A failed lookup is logged and
+        the last good answer is used only while it's under _ROUTING_STALE_SECONDS old, else
+        none (the user's events are held back)."""
+        if not user_id or isinstance(user_id, bool):
+            return []
+        key = (uid, user_id)
+        now = time.monotonic()
+        with self._routing_lock:
+            cached = self._routing_cache("_routes_by_uid").get(key)
+        if cached is not None and now - cached[0] < _ROUTES_CACHE_SECONDS:
+            return cached[1]
+        try:
+            tokens = list(dict.fromkeys(route_token(p) for p in self._query_routed_partner_ids(uid, user_id)))
+        except Exception as e:  # noqa: BLE001 -- fail closed, but keep the bridge running
+            if self._routing_log_due("routes_lookup"):
+                logger.error(f"FEDHUB outbound: couldn't read the user routes (not sending what can't be checked): {e}")
+            # The cache keeps the time of the last successful read: never refreshed here
+            if cached is not None and now - cached[0] < _ROUTING_STALE_SECONDS:
+                return cached[1]
+            return []
+        with self._routing_lock:
+            cache = self._routing_cache("_routes_by_uid")
+            if len(cache) > _ROUTES_CACHE_MAX:
+                cache.clear()
+            cache[key] = (now, tokens)
+        return tokens
+
+    def _fetch_partner_ids_by_server(self):
+        """``(own hub id, {remoteServerId: partner id})`` from the hub's live state, like
+        fedhub_names.names_from_hub but keyed to the partner ids routes are stored under.
+        Raises on any hub failure."""
+        from raven import fedhub_partners as fp
+
+        request = fedhub_names.request_fn(self._cfg)
+        config = fedhub_names._get(request, "/getBrokerConfig") or {}
+        known = fedhub_names._get(request, "/getKnownCaGroups") or []
+        policy = fedhub_names._get(request, "/getActivePolicy", missing_ok=True) or {}
+        connections = fedhub_names._get(request, "/getActiveConnections") or []
+        own = fp.own_ca(known)
+        partners, _, _ = fp.build_partners(
+            policy if isinstance(policy.get("policy"), dict) else {},
+            own["uid"] if own else None, known, connections, {}, None,
+        )
+        by_server = {}
+        for partner in partners:
+            for conn in partner.get("connections") or []:
+                server_id = conn.get("remoteServerId")
+                if server_id and partner.get("id"):
+                    by_server[server_id] = partner["id"]
+        return config.get("id") or None, by_server
+
+    def _partner_ids_by_server(self, force=False):
+        """_fetch_partner_ids_by_server, cached. Server ids learnt once are kept. ``force``
+        (an unknown provenance id: a partner that just reconnected has a new full id) asks the
+        hub again before the cache is stale, but at most every _PARTNER_IDS_MIN_REFRESH_SECONDS."""
+        now = time.monotonic()
+        with self._routing_lock:
+            state = self._routing_cache("_partner_ids")
+            at, ok = state.get("at"), state.get("ok", False)
+            ttl = _PARTNER_IDS_CACHE_SECONDS if ok else _PARTNER_IDS_FAILURE_SECONDS
+            if force:
+                ttl = min(ttl, _PARTNER_IDS_MIN_REFRESH_SECONDS)
+            if at is not None and now - at < ttl:
+                return state.get("own_hub_id"), dict(state.get("by_server") or {})
+            # Claim the refresh so the other threads keep using what's there meanwhile
+            state["at"] = now
+        try:
+            own_hub_id, by_server = self._fetch_partner_ids_by_server()
+            ok = True
+        except Exception as e:  # noqa: BLE001 -- hub down: events just can't be attributed
+            if self._routing_log_due("partner_ids"):
+                logger.warning(f"FEDHUB inbound: couldn't ask the hub which partner is which: {e}")
+            own_hub_id, by_server, ok = None, {}, False
+        with self._routing_lock:
+            state = self._routing_cache("_partner_ids")
+            known = dict(state.get("by_server") or {})
+            known.update(by_server)
+            if len(known) > _ROUTES_CACHE_MAX:
+                known = by_server
+            state.update(at=now, ok=ok, by_server=known, own_hub_id=own_hub_id or state.get("own_hub_id"))
+            return state["own_hub_id"], dict(known)
+
+    @staticmethod
+    def _partners_named(ids, by_server, own_hub_id):
+        """``(partner ids, unknown ids)`` for provenance ``ids``: exact remoteServerId matches
+        only (unlike fedhub_names.lookup, no matching on the server_base: a made-up id with a
+        routed partner's base mustn't count as that partner). Our own hub's ids are neither."""
+        partners, unknown = set(), []
+        for provenance_id in ids:
+            if fedhub_names.is_own_hub(provenance_id, own_hub_id):
+                continue
+            partner_id = by_server.get(provenance_id)
+            if partner_id:
+                partners.add(partner_id)
+            else:
+                unknown.append(provenance_id)
+        return partners, unknown
+
+    def _source_partner(self, federated_event, route_groups=()):
+        """The id of the partner an inbound event came from (one of its provenance ids is
+        exactly the remoteServerId of that partner's connection), or None.
+
+        Provenance is set by the senders (the hub only adds its own id; nothing on the gRPC
+        stream says which connection an event came in on), so it's checked strictly: when the
+        ids name more than one partner the event is dropped (None) rather than handed to one of
+        them -- otherwise partner B could put routed partner A's id in its provenance and have
+        its events delivered to A's routed users. An id the cached ids don't know makes the
+        bridge ask the hub again (rate limited), which picks up a partner that reconnected
+        with a new full id. ``route_groups`` is unused (kept for callers)."""
+        ids = [p.federationServerId for p in federated_event.federateProvenance if p.federationServerId]
+        if not ids:
+            return None
+        own_hub_id, by_server = self._partner_ids_by_server()
+        partners, unknown = self._partners_named(ids, by_server, own_hub_id)
+        if unknown:
+            own_hub_id, by_server = self._partner_ids_by_server(force=True)
+            partners, unknown = self._partners_named(ids, by_server, own_hub_id)
+        if len(partners) > 1:
+            if self._routing_log_due(("ambiguous", tuple(sorted(partners)))):
+                logger.warning(
+                    "FEDHUB inbound: an event's provenance names several partners ({}); "
+                    "dropping it".format(", ".join(sorted(partners)))
+                )
+            return None
+        return next(iter(partners), None)
+
+    def _route_groups(self):
+        """Names of the route groups on this server (partners with routed users), or None if
+        the local groups couldn't be read."""
+        local = self._local_group_names()
+        if local is None:
+            return None
+        return {name for name in local if is_partner_token(name)}
+
+    def _inbound_route(self, federated_event):
+        """For an inbound event: ``(partner id or None, its route group or None)``. The event
+        may be delivered only when there's a route group: anything else (no routes here, the
+        local groups or the hub unreadable, a partner that can't be identified or has no
+        routed users) means drop it. Only asks the hub when this server has route groups."""
+        route_groups = self._route_groups()
+        if not route_groups:
+            if route_groups is None and self._routing_log_due("inbound_groups_unreadable"):
+                logger.warning("FEDHUB inbound: couldn't read the local groups; dropping federated events")
+            return None, None
+        try:
+            partner_id = self._source_partner(federated_event, route_groups)
+        except Exception as e:  # noqa: BLE001 -- can't tell: drop, keep the bridge running
+            logger.error(f"FEDHUB inbound: couldn't work out the sending partner: {e}")
+            partner_id = None
+        if partner_id is None:
+            ids = sorted(p.federationServerId for p in federated_event.federateProvenance)
+            if self._routing_log_due(("unattributed", tuple(ids))):
+                logger.warning(
+                    "FEDHUB inbound: can't tell which partner sent an event (provenance {}); "
+                    "dropping it".format(ids)
+                )
+            return None, None
+        token = route_token(partner_id)
+        if token not in route_groups:
+            if self._routing_log_due(("unrouted", partner_id)):
+                logger.info(
+                    f"FEDHUB inbound: dropping events from partner {partner_id}: no users are routed to it"
+                )
+            return partner_id, None
+        return partner_id, token
+
+    def _query_recipient_routed(self, partner_id, recipient):
+        """The uid of the local device ``recipient`` names (its uid, else its callsign) if that
+        device's user is routed to ``partner_id``, else None. The DM then goes to that uid's
+        ``dms`` key, never the callsign's: several connected devices can share a callsign (and
+        its queue), and only the device the callsign resolves to here was checked."""
+        from sqlalchemy import text
+
+        with self.context:
+            try:
+                device = db.session.execute(
+                    text("SELECT uid, user_id FROM euds WHERE uid = :key"), {"key": recipient}
+                ).first()
+                if device is None:
+                    device = db.session.execute(
+                        text("SELECT uid, user_id FROM euds WHERE callsign = :key"), {"key": recipient}
+                    ).first()
+                if device is None or not device[1]:
+                    return None
+                row = db.session.execute(
+                    text(
+                        "SELECT 1 FROM federation_user_routes "
+                        "WHERE partner_id = :partner AND user_id = :user_id LIMIT 1"
+                    ),
+                    {"partner": partner_id, "user_id": device[1]},
+                ).first()
+            except Exception:
+                db.session.rollback()
+                raise
+        return device[0] if row is not None else None
 
     def _server_event_generator(self, generation=None):
         # One generator per ServerEventStream call. After a call ends (a
@@ -775,13 +1073,21 @@ class FigFederateClient:
         elif self._sent.seen(geo):
             return
 
+        # Users routing: only a partner with routed users here shares anything with this
+        # server, and only with them. Anything else -- no routes, a partner that can't be
+        # identified, one with no routed users -- is dropped here, before it's stored, shown
+        # on the map, made an EUD or added to the DM roster.
+        partner_id, route_group = self._inbound_route(federated_event)
+        if not route_group:
+            return
+
         with self._known_remote_members_lock:
             known = self._known_remote_members.get(geo.uid, "")
             resolved_callsign = geo.screenName or self._extract_callsign_from_other(geo.other) or known
             self._known_remote_members[geo.uid] = resolved_callsign
 
         if geo.other.startswith(_DM_MARKER):
-            self._handle_federated_dm(geo, inbound_channel)
+            self._handle_federated_dm(geo, inbound_channel, federated_event, route=(partner_id, route_group))
             return
 
         provenance_id = self._provenance_id(federated_event) or "unknown-federate"
@@ -810,36 +1116,23 @@ class FigFederateClient:
         else:
             sender_uid = self._known_creator_uid(geo) or self.context.app.config.get("RAVEN_NODE_ID")
 
-        # federateGroups carries the sending server's own group name(s) for
-        # this event (see _on_outbound_message) -- route it straight to the
-        # same-named group(s) here rather than through federate_user_id's
-        # (the "Server" account's) own memberships, so it reaches whichever
-        # group it actually belongs to instead of only whatever "Server"
-        # happens to be a member of. Falls back to the old user_id-based
-        # routing if a peer doesn't set it (e.g. Fed group's own bootstrap
-        # membership on "Server" still covers that case either way).
-        #
-        # The names come from the partner, so only groups that exist here and
-        # aren't local-only (see _allowed_target_groups) are honoured. If the
-        # event named groups and none of them qualify, target_groups_rejected
-        # tells cot_parser not to fall back to the "Server" account's groups:
-        # the event reaches no group, as it did before when the named groups
-        # didn't exist here.
-        cot_xml = geoevent_to_cot_xml(geo)
-        named = [g for g in federated_event.federateGroups if g != "__ANON__"]
-        target_groups = self._allowed_target_groups(named, provenance_id)
-        message = json.dumps(
-            {
-                "uid": sender_uid,
-                "cot": cot_xml,
-                "user_id": self.federate_user_id,
-                "target_groups": target_groups,
-                "target_groups_rejected": bool(named) and not target_groups,
-                # Tells cot_parser this came in over federation, so it can keep
-                # the device's EUD row live (see update_federated_eud there).
-                "federated_from": provenance_id,
-            }
-        )
+        # Delivered to the partner's route group only, so just its routed users get its data,
+        # whatever groups it named (federateGroups is set by the sender, and the names are
+        # never mapped onto local groups). route_group also makes cot_parser keep a <dest>
+        # addressed event (a TAK Server partner's direct chat) to that group's members, and
+        # federated_from tells it this came in over federation (it drops such an event
+        # without a route group, and keeps the device's EUD row live, see
+        # update_federated_eud there).
+        body = {
+            "uid": sender_uid,
+            "cot": geoevent_to_cot_xml(geo),
+            "user_id": self.federate_user_id,
+            "target_groups": [route_group],
+            "target_groups_rejected": False,
+            "federated_from": provenance_id,
+            "route_group": route_group,
+        }
+        message = json.dumps(body)
 
         self._injected.remember(geo)
 
@@ -847,10 +1140,14 @@ class FigFederateClient:
 
     def _local_group_names(self):
         """Names of the groups that exist on this server, cached for
-        _LOCAL_GROUPS_CACHE_SECONDS. None if they couldn't be read (and never were)."""
+        _LOCAL_GROUPS_CACHE_SECONDS. None if they couldn't be read: after a failed read the last
+        good answer is used only while it's under _ROUTING_STALE_SECONDS old (_local_groups_at
+        is the time of the last successful read and is never refreshed on a failure), then
+        None, so inbound events are dropped."""
         now = time.monotonic()
         cached = getattr(self, "_local_groups", None)
-        if cached is not None and now - getattr(self, "_local_groups_at", 0.0) < _LOCAL_GROUPS_CACHE_SECONDS:
+        age = now - getattr(self, "_local_groups_at", 0.0)
+        if cached is not None and age < _LOCAL_GROUPS_CACHE_SECONDS:
             return cached
         try:
             with self.context:
@@ -859,49 +1156,16 @@ class FigFederateClient:
             self._local_groups_at = now
             return names
         except Exception as e:  # noqa: BLE001 -- never let the lookup stop federation
-            logger.error(f"FEDHUB inbound: couldn't read the local groups: {e}")
-            return cached
-
-    def _allowed_target_groups(self, names, provenance_id):
-        """The federateGroups names a partner's event may be routed to here.
-
-        federateGroups is set by the sending server, so a partner could otherwise name any
-        group on this server, including the "Link: a and b" groups that connect exactly two
-        local users, and have cot_parser publish into it. Which partner may share into which
-        group is set on the Federation Hub page (each partner's receive filter, enforced by
-        the hub before the event reaches this bridge); the bridge can't map an event back to
-        a partner's policy node on its own, so here it enforces what holds for every
-        partner: the group must exist on this server and must not be local-only
-        (is_local_only_group). Refused names are logged at most every
-        _REJECTED_GROUP_LOG_SECONDS per partner and group."""
-        if not names:
-            return []
-        local = self._local_group_names()
-        allowed, rejected = [], []
-        for name in dict.fromkeys(names):
-            if is_local_only_group(name) or (local is not None and name not in local):
-                rejected.append(name)
-            else:
-                allowed.append(name)
-        if rejected:
-            now = time.monotonic()
-            logged = getattr(self, "_rejected_group_logged", None)
-            if logged is None:
-                logged = self._rejected_group_logged = {}
-            fresh = [
-                n for n in rejected
-                if now - logged.get((provenance_id, n), -_REJECTED_GROUP_LOG_SECONDS) >= _REJECTED_GROUP_LOG_SECONDS
-            ]
-            for n in fresh:
-                logged[(provenance_id, n)] = now
-            if len(logged) > 4096:
-                logged.clear()
-            if fresh:
-                logger.warning(
-                    "FEDHUB inbound: ignoring group(s) {} named by federate {}: not a group on "
-                    "this server, or local-only".format(fresh, provenance_id)
-                )
-        return allowed
+            if self._routing_log_due("local_groups"):
+                logger.error(f"FEDHUB inbound: couldn't read the local groups: {e}")
+            try:
+                with self.context:
+                    db.session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            if cached is not None and age < _ROUTING_STALE_SECONDS:
+                return cached
+            return None
 
     def _provenance_id(self, federated_event):
         # The hub keeps provenance in a set, so [0] is arbitrary: with a partner hub in
@@ -918,7 +1182,7 @@ class FigFederateClient:
             own_hub_id = None
         return fedhub_names.pick_provenance(ids, own_hub_id)
 
-    def _handle_federated_dm(self, geo: fig_pb2.GeoEvent, inbound_channel):
+    def _handle_federated_dm(self, geo: fig_pb2.GeoEvent, inbound_channel, federated_event=None, route=None):
         # Unlike a position/contact event, a direct message doesn't get
         # injected as a new local CoT -- it goes straight to the `dms`
         # exchange with the recipient's own uid/callsign as the routing
@@ -931,9 +1195,29 @@ class FigFederateClient:
         if not routing_key or not raw_xml:
             logger.warning(f"FEDHUB inbound DM: malformed envelope for uid={geo.uid}, dropping")
             return
+        # Only from a partner with routed users here, and only to its routed users. ``route``:
+        # (partner id, route group) as _handle_federated_event already worked it out.
+        if route is None:
+            route = self._inbound_route(federated_event) if federated_event is not None else (None, None)
+        partner_id, route_group = route
+        if not route_group:
+            logger.info(f"FEDHUB inbound: dropped DM from uid={geo.uid} to '{routing_key}': no routed partner")
+            return
+        try:
+            recipient_uid = self._query_recipient_routed(partner_id, routing_key)
+        except Exception as e:  # noqa: BLE001 -- can't tell: hold it back
+            logger.error(f"FEDHUB inbound DM: couldn't read the user routes, dropping: {e}")
+            return
+        if not recipient_uid:
+            logger.info(
+                f"FEDHUB inbound: dropped DM from uid={geo.uid} to '{routing_key}': "
+                f"not routed to partner {partner_id}"
+            )
+            return
         message = json.dumps({"uid": geo.uid, "cot": raw_xml})
-        inbound_channel.basic_publish(exchange="dms", routing_key=routing_key, body=message)
-        logger.info(f"FEDHUB inbound: delivered DM from uid={geo.uid} to '{routing_key}'")
+        # To the checked device's uid key, not a callsign another device may share
+        inbound_channel.basic_publish(exchange="dms", routing_key=recipient_uid, body=message)
+        logger.info(f"FEDHUB inbound: delivered DM from uid={geo.uid} to '{routing_key}' ({recipient_uid})")
 
     def _known_creator_uid(self, geo: fig_pb2.GeoEvent) -> str | None:
         """The uid in the event's <link relation="p-p"> (the device that made
@@ -1268,6 +1552,7 @@ def main():
             time.sleep(3600)
 
     client = FigFederateClient(app.app_context())
+    fedhub_bridge_control.on_routes_changed(client.invalidate_routing_caches)
     client.start()
     while True:
         time.sleep(3600)

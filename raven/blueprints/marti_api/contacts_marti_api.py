@@ -3,6 +3,7 @@
 from flask import Blueprint, jsonify
 from sqlalchemy import select
 
+from raven import federation_visibility
 from raven.extensions import db
 from raven.marti_auth import marti_caller_required
 from raven.models.EUD import EUD
@@ -14,7 +15,8 @@ contacts_api = Blueprint("contacts_api", __name__)
 @marti_caller_required
 def get_all_contacts():
     contacts = []
-    for eud in db.session.execute(select(EUD)).scalars():
+    visibility = federation_visibility.for_request()
+    for eud in db.session.execute(visibility.apply(select(EUD), visibility.eud_clause())).scalars():
         contacts.append(
             {
                 "filterGroups": [],

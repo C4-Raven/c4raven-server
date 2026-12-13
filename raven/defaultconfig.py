@@ -134,6 +134,9 @@ class DefaultConfig:
         "RAVEN_FEDHUB_FEDERATE_KEY", f"{_FEDHUB_FILES}/raven-federate-unencrypted.key"
     )
     RAVEN_FEDHUB_FEDERATE_CA = os.getenv("RAVEN_FEDHUB_FEDERATE_CA", f"{_FEDHUB_FILES}/ca.pem")
+    # DEPRECATED, ignored except to find the old group to delete: Users routing (Federation
+    # Hub > Users routing) replaced the "Fed group". raven.app.remove_federate_group deletes the
+    # SYSTEM group of this name at startup. Kept so existing config files still load.
     RAVEN_FEDHUB_FEDERATE_GROUP = os.getenv("RAVEN_FEDHUB_FEDERATE_GROUP", "Fed group")
     RAVEN_FEDHUB_FEDERATE_UID = os.getenv("RAVEN_FEDHUB_FEDERATE_UID", "raven-federate")
     RAVEN_FEDHUB_FEDERATE_USERNAME = os.getenv("RAVEN_FEDHUB_FEDERATE_USERNAME", "Server")

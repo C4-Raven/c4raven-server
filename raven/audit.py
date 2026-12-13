@@ -308,6 +308,7 @@ ADMIN_ACTION_LABELS = {
     "update_partner": "Changed federation server",
     "delete_partner": "Removed federation server",
     "reconnect_partner": "Reconnected federation server",
+    "update_user_routes": "Changed federation user routing",
     "repair_policy": "Repaired federation policy",
     "inspect_ca": "Inspected federation CA certificate",
     "generate_token": "Generated federation token",

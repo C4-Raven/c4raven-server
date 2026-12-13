@@ -16,6 +16,7 @@ import os
 import random
 import re
 import sys
+import time
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -40,6 +41,7 @@ from raven.cot_sharing import parse_fileshare  # noqa: F401  (re-exported, other
 from raven.db_upsert import insert_ignore
 from raven.defaultconfig import DefaultConfig
 from raven.extensions import db, logger
+from raven.fedhub_routing import ROUTE_PREFIX, is_partner_token, is_route_token
 from raven.functions import (
     add_unknown_point,
     cot_type_to_2525c,
@@ -154,6 +156,12 @@ def _filter_target_groups(target_groups, target_groups_rejected):
     groups = [name for name in target_groups if not is_local_only_group(name)]
     rejected = bool(target_groups_rejected) or (bool(target_groups) and not groups)
     return groups, rejected
+
+
+def _route_group_of(body):
+    """The route group the federation bridge restricted an inbound event to, if any."""
+    name = body.get("route_group") if body.get("federated_from") else None
+    return name if is_partner_token(name) else None
 
 
 def _utc_naive(value):
@@ -301,7 +309,7 @@ def status():
 app = create_app()
 
 # Imported after create_app(): the user models need Flask-Security's db info first
-from raven import cot_sharing, offline_chat  # noqa: E402
+from raven import cot_sharing, federation_visibility, offline_chat  # noqa: E402
 from raven.models.Alert import Alert  # noqa: E402
 from raven.models.CasEvac import CasEvac  # noqa: E402
 from raven.models.Chatrooms import Chatroom  # noqa: E402
@@ -365,13 +373,57 @@ class CoTController:
         socket_io = getattr(self, "socketio", None)
         if socket_io is None:
             return
+        # What came in from a Federation Hub partner goes to the web administrators only
+        # (raven.federation_visibility): the event being parsed is federated, or the item is a
+        # federated device
+        federated = bool(self.__dict__.get("_emitting_federated")) or federation_visibility.is_federated_payload(
+            data
+        )
         try:
-            socket_io.emit(event_name, data, namespace=SOCKETIO_NAMESPACE)
+            socket_io.emit(
+                event_name, data, namespace=SOCKETIO_NAMESPACE, **federation_visibility.emit_kwargs(federated)
+            )
         except Exception as e:
             self.logger.error(f"Failed to emit {event_name}: {e}")
 
     def _node_id(self):
         return self.config.get("RAVEN_NODE_ID")
+
+    # How long "the Federation Hub account doesn't exist (yet)" is remembered
+    _FEDERATE_USER_MISS_SECONDS = 60
+
+    def _federate_user_id(self):
+        """The id of the account inbound federated CoT is attributed to
+        (RAVEN_FEDHUB_FEDERATE_USERNAME, "Server"), or None. Found once, then cached; a miss
+        or a failed lookup is retried after _FEDERATE_USER_MISS_SECONDS."""
+        cached = self.__dict__.get("_federate_user_cache")
+        now = time.monotonic()
+        if cached is not None and (cached[1] is not None or now - cached[0] < self._FEDERATE_USER_MISS_SECONDS):
+            return cached[1]
+        username = self.config.get("RAVEN_FEDHUB_FEDERATE_USERNAME")
+        user_id = None
+        if username:
+            from raven.models.user import User
+
+            try:
+                with self.context:
+                    user_id = self.db.session.execute(
+                        select(User.id).where(User.username == username)
+                    ).scalar_one_or_none()
+            except Exception as e:
+                self._safe_rollback()
+                self.logger.error(f"Couldn't look up the Federation Hub account: {e}")
+        self.__dict__["_federate_user_cache"] = (now, user_id)
+        return user_id
+
+    def _federated(self, body_or_flag, user_id):
+        """Whether an event came in over Federation Hub: the bridge marked it (federated_from)
+        or it's attributed to the Federation Hub account. Such an event is only ever
+        delivered to its route group (raven/fedhub_routing.py), never to the account's own
+        groups or __ANON__."""
+        if body_or_flag is True or (isinstance(body_or_flag, dict) and "federated_from" in body_or_flag):
+            return True
+        return bool(user_id) and user_id == self._federate_user_id()
 
     # --- RabbitMQ -----------------------------------------------------------------------------
 
@@ -395,6 +447,8 @@ class CoTController:
         self.rabbit_channel.start_consuming()
 
     def on_message(self, channel, basic_deliver, properties, body):
+        # Whether what _emit pushes for this message came in from a federation partner
+        self._emitting_federated = False
         try:
             body = json.loads(body)
             if body.get("disconnected"):
@@ -415,21 +469,48 @@ class CoTController:
                 uid = None
             user_id = body.get("user_id")
             target_groups_rejected = bool(body.get("target_groups_rejected"))
+            route_group = _route_group_of(body)
+            federated = self._federated(body, user_id)
+            self._emitting_federated = federated
+            if federated and not route_group:
+                # Federated in with no route group: not from a partner with routed users here
+                # (the bridge drops those itself). Nothing of it is stored, shown or delivered.
+                self.logger.warning(f"Dropped a federated event from {uid}: no Federation Hub route group")
+                channel.basic_ack(delivery_tag=basic_deliver.delivery_tag)
+                return
 
             with self.context:
                 cot_pk = self.insert_cot(soup, event, uid)
                 point_pk = self.parse_point(event, uid, cot_pk)
                 self.parse_geochat(event, cot_pk, point_pk)
                 self.queue_offline_chat(
-                    event, uid, body.get("user_id"), body.get("target_groups"), target_groups_rejected
+                    event,
+                    uid,
+                    body.get("user_id"),
+                    body.get("target_groups"),
+                    target_groups_rejected,
+                    route_group=route_group,
+                    federated=federated,
                 )
                 self.parse_video(event, cot_pk, user_id)
                 for item_parser in self._point_item_parsers:
                     item_parser(event, uid, point_pk, cot_pk)
                 self.parse_stats(event, uid)
-                self.generate_mission_change(uid, event)
+                # A partner's <dest mission=...> would publish to every subscriber of a local
+                # mission and store it as mission content, past its route group: never for
+                # federated events (Users routing is the only way federated data gets in)
+                if not federated:
+                    self.generate_mission_change(uid, event)
                 self.record_fileshare_recipients(event, uid, user_id)
-                self.route_cot(event, uid, user_id, body.get("target_groups"), target_groups_rejected)
+                self.route_cot(
+                    event,
+                    uid,
+                    user_id,
+                    body.get("target_groups"),
+                    target_groups_rejected,
+                    route_group=route_group,
+                    federated=federated,
+                )
                 if "federated_from" in body:
                     self.update_federated_eud(event, uid, body["federated_from"])
         except Exception as e:
@@ -642,8 +723,16 @@ class CoTController:
                     session.rollback()
                     self.logger.debug(f"Chatroom member {value} not stored: {e}")
 
-    def queue_offline_chat(self, event, uid, user_id, target_groups=None, target_groups_rejected=False):
+    def queue_offline_chat(
+        self, event, uid, user_id, target_groups=None, target_groups_rejected=False, route_group=None,
+        federated=False,
+    ):
         if not uid or not event.find("__chat"):
+            return
+        if route_group:
+            # A federated event goes to its partner's route group and nowhere else
+            target_groups, target_groups_rejected = [route_group], False
+        elif self._federated(federated, user_id):
             return
         groups, rejected = _filter_target_groups(target_groups, target_groups_rejected)
         if rejected and not groups and not event.find("dest"):
@@ -651,7 +740,13 @@ class CoTController:
             return
         with self.context:
             offline_chat.queue_offline_chat(
-                self.db.session, event, uid, user_id, target_groups=groups if target_groups is not None else None
+                self.db.session,
+                event,
+                uid,
+                user_id,
+                target_groups=groups if target_groups is not None else None,
+                route_group=route_group,
+                federated=bool(route_group) or self._federated(federated, user_id),
             )
 
     def parse_video(self, event, cot_pk, user_id=None):
@@ -981,11 +1076,30 @@ class CoTController:
 
     # --- routing ------------------------------------------------------------------------------
 
-    def route_cot(self, event, uid, user_id, target_groups=None, target_groups_rejected=False):
+    def route_cot(
+        self, event, uid, user_id, target_groups=None, target_groups_rejected=False, route_group=None,
+        federated=False,
+    ):
+        """Publishes an event to the devices it's for. ``route_group``: the event came from a
+        Federation Hub partner this server routes users to (raven/fedhub_routing.py): it goes
+        to that route group only, and a <dest> recipient must be one of its members. A
+        federated event (``federated``, or one attributed to the Federation Hub account)
+        without a route group goes nowhere: never to __ANON__ or that account's groups."""
         if not uid or uid == self._node_id():
+            return
+        if route_group:
+            target_groups, target_groups_rejected = [route_group], False
+        elif self._federated(federated, user_id):
+            self.logger.warning(f"Not routing a federated event from {uid}: no Federation Hub route group")
             return
 
         message = {"uid": uid, "cot": str(event)}
+        if user_id and not route_group:
+            # The account it was published as: only a TLS-authenticated device or a logged-in
+            # web user has one. The Federation Hub bridge federates an event only when this is
+            # the account that owns the sending device (a plain-TCP client or a relay claiming
+            # someone's uid doesn't carry it), see federation_hub_daemon._route_tokens
+            message["user_id"] = user_id
         groups, rejected = _filter_target_groups(target_groups, target_groups_rejected)
         dests = event.find_all("dest")
 
@@ -1002,9 +1116,22 @@ class CoTController:
                 callsign = dest.attrs.get("callsign")
                 dest_uid = dest.attrs.get("uid")
                 if callsign:
-                    self._publish("dms", callsign, message)
+                    key, field = callsign, "callsign"
                 elif dest_uid and dest_uid != uid:
-                    self._publish("dms", dest_uid, message)
+                    key, field = dest_uid, "uid"
+                else:
+                    continue
+                if route_group:
+                    # To the checked device's own uid key: a callsign's queue can be shared by
+                    # other connected devices using the same callsign
+                    recipient_uid = self._routed_recipient(route_group, field, key)
+                    if not recipient_uid:
+                        self.logger.info(
+                            f"Dropped a direct message from {uid} to {key}: not routed to its federation partner"
+                        )
+                        continue
+                    key = recipient_uid
+                self._publish("dms", key, message)
             return
 
         if not user_id:
@@ -1030,6 +1157,35 @@ class CoTController:
                     GroupUser.enabled.is_(True),
                 )
             ).scalars()
+        )
+
+    def _routed_recipient(self, route_group, field, key):
+        """The uid of the local device whose ``field`` ("uid" or "callsign") is ``key`` if it
+        belongs to a user in ``route_group`` (an enabled OUT membership), else None. Unknown
+        devices aren't."""
+        with self.context:
+            try:
+                return offline_chat.routed_recipient(self.db.session, route_group, field, key)
+            except Exception as e:
+                self.db.session.rollback()
+                self.logger.error(f"Couldn't check the federation route of {key}, not delivering: {e}")
+                return None
+
+    def _has_own_out_groups(self, user_id):
+        """Whether the user has an OUT membership (enabled or not) other than a Federation Hub
+        route group; without one, the user's devices read __ANON__ (EudHandler._out_group_keys)."""
+        return (
+            self.db.session.execute(
+                select(GroupUser.user_id)
+                .join(Group, Group.id == GroupUser.group_id)
+                .where(
+                    GroupUser.user_id == user_id,
+                    GroupUser.direction == "OUT",
+                    ~Group.name.startswith(ROUTE_PREFIX, autoescape=True),
+                )
+                .limit(1)
+            ).first()
+            is not None
         )
 
     # --- EUD status ---------------------------------------------------------------------------
@@ -1140,14 +1296,24 @@ class CoTController:
         SubElement(detail, "link", {"relation": "p-p", "uid": uid, "type": "a-f-G-U-C"})
         SubElement(detail, "_flow-tags_", {FLOW_TAG: now_string})
         message = {"uid": uid, "cot": tostring(event).decode()}
+        if user_id:
+            # As route_cot: lets the Federation Hub bridge tell partners the device went offline
+            message["user_id"] = user_id
 
         channel = self.rabbit_channel
         with self.context:
             bindings = []
             if channel is not None and channel.is_open and user_id:
                 for group in self._group_names(user_id, "OUT"):
-                    self._publish("groups", f"{group}.OUT", message)
+                    # A Federation Hub route group's other members share no group with this
+                    # device: its binding goes, but they aren't told (raven/fedhub_routing.py)
+                    if not is_route_token(group):
+                        self._publish("groups", f"{group}.OUT", message)
                     bindings.append(("groups", f"{group}.OUT"))
+                if not self._has_own_out_groups(user_id):
+                    # EudHandler bound __ANON__ for a user in no group of its own
+                    self._publish("groups", "__ANON__.OUT", message)
+                    bindings.append(("groups", "__ANON__.OUT"))
             elif channel is not None and channel.is_open and not getattr(channel, "is_closing", False):
                 self._publish("groups", "__ANON__.OUT", message)
                 bindings.append(("groups", "__ANON__.OUT"))

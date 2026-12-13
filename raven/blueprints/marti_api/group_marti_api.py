@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from raven.blueprints.marti_api.marti_api import verify_client_cert
 from raven.extensions import db, ldap_manager, logger
+from raven.fedhub_routing import is_route_token
 from raven.models.EUD import EUD
 from raven.models.Group import Group
 from raven.models.GroupUser import GroupUser
@@ -153,6 +154,9 @@ def get_all_groups():
         else:
             memberships = db.session.execute(select(GroupUser).filter_by(user_id=user.id)).scalars()
             for membership in memberships:
+                # Federation Hub route groups are Raven's plumbing, not groups to show on a device
+                if is_route_token(membership.group.name):
+                    continue
                 if membership.direction == Group.IN:
                     data.append(membership.group.to_marti_json_in())
                 else:
@@ -217,7 +221,11 @@ def _memberships(user) -> list[tuple[GroupUser, str]]:
     """(membership, group name) for each of the user's memberships; without any, the two __ANON__
     memberships (not in the session yet)"""
     rows = db.session.execute(select(GroupUser).filter_by(user_id=user.id)).scalars()
-    memberships = [(membership, membership.group.name) for membership in rows]
+    # Federation Hub route groups are managed on the Federation Hub page: a device can't toggle
+    # them, and they don't count as the user's own groups (see raven/fedhub_routing.py)
+    memberships = [
+        (membership, membership.group.name) for membership in rows if not is_route_token(membership.group.name)
+    ]
     if memberships:
         return memberships
 

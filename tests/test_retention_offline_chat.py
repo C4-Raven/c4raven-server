@@ -744,8 +744,12 @@ def test_cot_parser_passes_target_groups():
 
     from raven.cot_parser import cot_parser
 
+    import re
+
     source = inspect.getsource(cot_parser)
-    assert 'self.queue_offline_chat(\n                    event, uid, body.get("user_id"), body.get("target_groups")' in source
+    call = re.search(r"self\.queue_offline_chat\((.*?)\)\n", source, re.S)
+    args = [a.strip() for a in call.group(1).split(",") if a.strip()]
+    assert args[:4] == ["event", "uid", 'body.get("user_id")', 'body.get("target_groups")']
 
 
 def test_revoking_a_cert_drops_the_devices_queue(app, monkeypatch):

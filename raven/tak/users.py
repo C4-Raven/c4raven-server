@@ -479,14 +479,19 @@ def _drop_row(username):
     row = raven_row(username)
     if row is None or row.source != SOURCE_TAK:
         return
+    from raven.blueprints.raven_api.user_api import _forget_routes, _release_partners
+
     try:
         db.session.query(GroupUser).filter(GroupUser.user_id == row.id).delete(synchronize_session=False)
         db.session.query(UserFilterMember).filter(UserFilterMember.user_id == row.id).delete(synchronize_session=False)
+        unrouted = _forget_routes(row.id)
         app.security.datastore.delete_user(row)
         db.session.commit()
     except BaseException as e:
         db.session.rollback()
         logger.error(f"Failed to remove the Raven row of TAK user {username}: {e}")
+        return
+    _release_partners(unrouted)
 
 
 # ------------------------------------------------------------------------------ passwords

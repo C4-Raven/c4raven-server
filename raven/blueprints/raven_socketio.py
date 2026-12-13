@@ -8,7 +8,7 @@ import functools
 
 from flask import Blueprint, request
 from flask_security import current_user
-from flask_socketio import disconnect
+from flask_socketio import disconnect, join_room
 
 from raven.extensions import logger, socketio
 
@@ -53,6 +53,17 @@ def administrator_only(f):
 @authenticated_only
 def connect(auth=None):
     logger.debug("Socket.IO client connected: {}".format(current_user.username))
+    # Data from Federation Hub partners is pushed to web administrators only (see
+    # raven.federation_visibility); everyone else gets it on their devices if routed to it
+    from raven.federation_visibility import ADMIN_ROOM, sees_everything
+
+    if sees_everything(current_user):
+        _join(ADMIN_ROOM)
+
+
+def _join(room):
+    # Looked up through module globals at call time so tests can substitute it.
+    join_room(room, sid=request.sid, namespace=request.namespace)
 
 
 @socketio.on("message", namespace=NAMESPACE)

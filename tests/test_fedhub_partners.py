@@ -423,6 +423,13 @@ def hub(monkeypatch):
     monkeypatch.setitem(api._BROKER_CONFIG_CACHE, "value", None)
     monkeypatch.setattr(fp, "resolve", lambda host: (True, ["192.0.2.10"], None))
     monkeypatch.setattr(fp, "tcp_connect", lambda host, port, timeout=3: (True, None))
+    # Route changes tell the bridge over RabbitMQ: record them instead (never the real broker)
+    from raven import fedhub_bridge_control
+
+    fake.routes_changed = []
+    monkeypatch.setattr(
+        fedhub_bridge_control, "notify_routes_changed", lambda cfg: fake.routes_changed.append(True) or True
+    )
     return fake
 
 
@@ -639,7 +646,7 @@ def test_create_they_dial(app, admin, hub):
     assert p["ca"]["expires"]
     assert p["share"] == p["receive"] == {"type": "allGroups", "allowed": [], "disallowed": []}
     assert p["status"] == "waiting"
-    assert p["problems"] == []
+    assert p["problems"] == ["no_users_routed"]  # information only: nobody routed to it yet
     assert p["traffic"] == {"msgs_out": 0, "msgs_in": 0, "bytes_out": 0, "bytes_in": 0}
     # CA uploaded, then the policy saved, then activated
     order = hub.paths("POST /addNewGroupCa", "POST /saveFederationPolicy", "GET /activateFederationPolicy")
@@ -847,7 +854,9 @@ def test_patch_share_enabled_and_interconnected(admin, hub):
     assert p["share"] == {"type": "allowed", "allowed": ["Ops"], "disallowed": []}
     assert p["enabled"] is False and p["status"] == "disabled"
     assert p["interconnected"] is False
-    assert "filter_not_all_groups" in p["problems"]
+    # Nobody is routed to it, so it shares nothing whatever the filter: not a problem
+    assert p["routed_users"] == 0 and "filter_not_all_groups" not in p["problems"]
+    assert "no_users_routed" in p["problems"]
 
 
 def test_patch_direction_round_trip(admin, hub):
@@ -973,7 +982,9 @@ def test_check_codes_and_order(admin, hub, monkeypatch):
     assert all(by[c]["ok"] for c in ("ca_trusted", "ca_in_policy", "rules_out", "rules_in",
                                      "filter_compatible", "dial_direction", "dns", "tcp", "ca_expiry"))
     assert by["connected"]["ok"] is False and by["connected"]["fix"]
-    assert by["traffic_flowing"]["level"] == "warning"
+    # Nobody routed to it yet: information, not a warning
+    assert by["traffic_flowing"]["level"] == "info" and by["traffic_flowing"]["ok"] is True
+    assert by["traffic_flowing"]["detail"] == fp.no_users_routed_text()
 
     # both sides dial + DNS failure
     hub.connections = [dict(OTHER_HUB_CONN, groupIdentities=[tak_uid()])]
@@ -992,10 +1003,25 @@ def test_check_they_dial_skips_network(admin, hub):
     assert admin.get("/api/fedhub/partners/nope/check").status_code == 404
 
 
-def test_check_flags_filters(admin, hub):
+def test_check_filters_of_a_partner_nobody_is_routed_to_are_information(admin, hub):
     admin.patch(f"/api/fedhub/partners/{OTHER['uid']}", json={"share": {"type": "disallowed", "disallowed": ["x"]}})
     by = {c["code"]: c for c in admin.get(f"/api/fedhub/partners/{OTHER['uid']}/check").json}
-    assert by["filter_compatible"]["ok"] is False and by["filter_compatible"]["level"] == "warning"
+    assert by["filter_compatible"]["ok"] is True and by["filter_compatible"]["level"] == "info"
+    assert by["filter_compatible"]["detail"] == fp.no_users_routed_text()
+
+
+def test_check_flags_filters_when_not_annotated():
+    entry = {"ca_uid": None, "ca_node": None, "outgoing": None}
+    partner = {"id": "p", "kind": "tak_server", "share": {"type": "disallowed", "allowed": [], "disallowed": ["x"]},
+               "receive": dict(fp.ALL_GROUPS), "problems": [], "outgoing": None, "connections": [],
+               "traffic": {"msgs_in": 0, "msgs_out": 0}, "ca": None}
+    checks = fp.build_checks(entry, partner, fp.empty_policy(), "own", [], [])
+    by = {c["code"]: c for c in checks}
+    assert by["filter_compatible"]["level"] == "warning" and by["traffic_flowing"]["level"] == "warning"
+    # A partner with routed users whose share filter isn't the routing one
+    partner["routed_users"] = 2
+    by = {c["code"]: c for c in fp.build_checks(entry, partner, fp.empty_policy(), "own", [], [])}
+    assert by["filter_compatible"]["level"] == "warning"
 
 
 def test_reconnect(admin, hub):

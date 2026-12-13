@@ -32,8 +32,10 @@ class FakeSocketIO:
     def __init__(self):
         self.emitted = []
 
-    def emit(self, event, data, namespace=None):
+    def emit(self, event, data, namespace=None, to=None):
         self.emitted.append((event, data))
+        # A federated device is pushed to the web administrators only
+        self.rooms = getattr(self, "rooms", []) + [to]
 
 
 def event_of(xml):
@@ -73,6 +75,7 @@ def test_federated_sa_marks_eud_connected_and_announces_it(app):
     assert eud.team_id is not None and eud.team_role == "Team Member"
     assert [e for e, _ in c.socketio.emitted] == ["eud"]
     assert c.socketio.emitted[0][1]["federated_from"] == PEER
+    assert c.socketio.rooms == ["raven-admins"]
 
     # Later SA updates the row but doesn't re-announce an already-live device
     c.update_federated_eud(event_of(SA.format(uid=UID, t=T)), UID, PEER)
@@ -157,15 +160,20 @@ def test_shared_marker_is_attributed_to_its_known_creator(app):
 
 def _bridge(monkeypatch):
     """A FigFederateClient with no hub, broker or database: what it would publish to
-    cot_parser lands in .published, what it would send to the hub in ._outbound_queue."""
+    cot_parser lands in .published, what it would send to the hub in ._outbound_queue. Every
+    sender is routed to the partner, and every inbound event comes from it (Users routing
+    federates nothing else, see test_fedhub_bridge_routing.py)."""
     import queue
     import threading
 
     from raven.controllers import federation_hub_daemon as fhd
+    from raven.fedhub_routing import route_token
 
     bridge = object.__new__(fhd.FigFederateClient)
     bridge.self_uid = "raven-federate"
-    bridge.group_name = "Fed"
+    token = route_token(PEER)
+    monkeypatch.setattr(bridge, "_route_tokens", lambda uid, user_id=None: [token], raising=False)
+    monkeypatch.setattr(bridge, "_inbound_route", lambda event: (PEER, token), raising=False)
     bridge.federate_user_id = 1
     bridge._injected = fhd._RoundTripLog()
     bridge._sent = fhd._RoundTripLog()
@@ -209,15 +217,16 @@ T_LATER = "2026-11-11T07:56:00.950Z"
 
 
 def test_every_returning_copy_of_a_local_devices_sa_is_dropped(monkeypatch):
-    # cot_parser publishes a device's SA once per group it is in, the bridge sends each copy
-    # to the hub, and each one comes back -- from the hub itself or by way of the partner.
+    # cot_parser publishes a device's SA once per group it is in; the bridge sends the first
+    # copy to the hub, and it comes back -- from the hub itself or by way of the partner,
+    # perhaps more than once.
     bridge = _bridge(monkeypatch)
     for group in ("Fed", "Cyan", "Ops"):
         bridge._on_outbound_message(_sa_message(T), group)
-    assert bridge._outbound_queue.qsize() == 3
+    assert bridge._outbound_queue.qsize() == 1
 
-    for n in range(3):
-        bridge._handle_federated_event(_echo_of(bridge, n), None)
+    for _ in range(3):
+        bridge._handle_federated_event(_echo_of(bridge, 0), None)
 
     assert bridge.published == []
     assert UID not in bridge._known_remote_members

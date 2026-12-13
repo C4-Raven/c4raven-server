@@ -34,6 +34,7 @@ from sqlalchemy import select, update
 
 from raven import cert_revocation, metrics, offline_chat, remote_clear
 from raven.extensions import db, ldap_manager
+from raven.fedhub_routing import is_route_token
 from raven.functions import iso8601_string_from_datetime
 from raven.extensions import logger as raven_logger
 
@@ -948,14 +949,19 @@ class EudHandler(socketserver.BaseRequestHandler):
                 .scalars()
                 .all()
             )
-            if not rows:
-                return ["__ANON__.OUT"]
+            # Federation Hub route groups (raven/fedhub_routing.py) are bound like any group but
+            # don't count as groups of the user's own: with nothing else it still reads __ANON__
             keys = []
+            anonymous = True
             memberships = self._own_list("group_memberships")
             for row in rows:
                 memberships.append(row)
+                if not is_route_token(row.group.name):
+                    anonymous = False
                 if row.enabled:
                     keys.append(f"{row.group.name}.OUT")
+            if anonymous:
+                keys.insert(0, "__ANON__.OUT")
             return keys
 
     def _setup_queues(self):
@@ -1091,8 +1097,16 @@ class EudHandler(socketserver.BaseRequestHandler):
                 self.superseded = True
                 self._cancel_consumers()
                 self.logger.warning(f"{self._ident()} connected again: this older connection stops receiving")
+            elif action == "bind_route":
+                self._bind_route_group(message.get("key"))
+            elif action == "unbind_route":
+                self._unbind_route_group(message.get("key"))
             elif action == "disconnect":
                 self.logger.warning(f"{self._ident()} disconnected by the server")
+                if message.get("unbind_route"):
+                    # fedhub_routing.unbind_route's last resort: this connection closes without
+                    # unbinding its queue (it's "superseded"), so drop the route binding first
+                    self._unbind_route_group(message.get("unbind_route"), check_membership=False)
                 self.superseded = True
                 self._cancel_consumers()
                 try:
@@ -1102,6 +1116,96 @@ class EudHandler(socketserver.BaseRequestHandler):
         except Exception as e:
             self.logger.error(f"Failed to handle a control message for {self._ident()}: {e}")
             self.logger.error(traceback.format_exc())
+
+    def _bind_route_group(self, key):
+        """Binds this device's queue to a Federation Hub route group's key ("<token>.OUT") the
+        user was just routed to (fedhub_routing.bind_route), so the partner's data reaches it
+        without a reconnect. Only route group keys, only while the user really is in that
+        group (an enabled receive membership), and through _bind, so the binding goes when
+        the device disconnects. Runs on the RabbitMQ thread (a control message callback)."""
+        if not isinstance(key, str) or not key.endswith(".OUT"):
+            return
+        group_name = key[: -len(".OUT")]
+        if not is_route_token(group_name) or self.superseded or not self.is_consuming:
+            return
+        if not self.is_ssl or self.user is None or not self._channel_open():
+            return
+        from raven.models.Group import Group
+        from raven.models.GroupUser import GroupUser
+
+        with self._in_app():
+            try:
+                member = db.session.execute(
+                    select(GroupUser.user_id)
+                    .join(Group, Group.id == GroupUser.group_id)
+                    .where(
+                        Group.name == group_name,
+                        GroupUser.user_id == self.user.id,
+                        GroupUser.direction == "OUT",
+                        GroupUser.enabled.is_(True),
+                    )
+                ).first()
+            except Exception:
+                db.session.rollback()
+                raise
+        if member is None:
+            return
+        self._bind("groups", self.uid, key)
+        self.logger.info(f"{self._ident()} now receives Federation Hub route group {group_name}")
+
+    def _unbind_route_group(self, key, check_membership=True):
+        """Unbinds this device's queue from a Federation Hub route group's key ("<token>.OUT")
+        when the web process couldn't (fedhub_routing.unbind_route), so the partner's data stops
+        now, not at the next reconnect. Only route group keys. With ``check_membership`` it's
+        kept only while the user still has an enabled receive membership of that group (a
+        database error counts as "not a member": fail closed). If the unbind itself fails the
+        connection is closed, which unbinds everything it bound. Runs on the RabbitMQ thread."""
+        if not isinstance(key, str) or not key.endswith(".OUT"):
+            return
+        group_name = key[: -len(".OUT")]
+        if not is_route_token(group_name) or not self.uid:
+            return
+        if check_membership and self.user is not None:
+            from raven.models.Group import Group
+            from raven.models.GroupUser import GroupUser
+
+            member = None
+            try:
+                with self._in_app():
+                    try:
+                        member = db.session.execute(
+                            select(GroupUser.user_id)
+                            .join(Group, Group.id == GroupUser.group_id)
+                            .where(
+                                Group.name == group_name,
+                                GroupUser.user_id == self.user.id,
+                                GroupUser.direction == "OUT",
+                                GroupUser.enabled.is_(True),
+                            )
+                        ).first()
+                    except Exception:
+                        db.session.rollback()
+                        raise
+            except Exception as e:
+                self.logger.error(f"Couldn't check {self._ident()}'s route group {group_name}, unbinding it: {e}")
+                member = None
+            if member is not None:
+                return
+        entry = {"exchange": "groups", "routing_key": key, "queue": self.uid}
+        try:
+            if not self._channel_open():
+                raise RuntimeError("RabbitMQ channel is closed")
+            self.rabbit_channel.queue_unbind(exchange="groups", queue=self.uid, routing_key=key)
+        except Exception as e:
+            self.logger.error(
+                f"Couldn't unbind {self._ident()} from Federation Hub route group {group_name}, disconnecting it: {e}"
+            )
+            self.close_connection()
+            return
+        bound = self._own_list("bound_queues")
+        if entry in bound:
+            bound.remove(entry)
+        self.logger.info(f"{self._ident()} no longer receives Federation Hub route group {group_name}")
 
     def deliver_offline_chat(self, uid, platform):
         with self._state_lock:

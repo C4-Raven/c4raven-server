@@ -63,12 +63,18 @@ Three kinds of group all feed into that same mechanism:
   two older accounts can still have zero overlap and be invisible to each
   other until an admin connects them one of the ways above.
 
-Federation Hub visibility works the same way: `RAVEN_FEDHUB_FEDERATE_GROUP`
-("Fed group" by default) is just a named group like any other, and the
-protected `Server` account (`RAVEN_FEDHUB_FEDERATE_USERNAME`) that inbound
-federated CoT gets attributed to needs `IN` membership in it for that CoT to
-reach anyone. `create_default_groups` in `app.py` bootstraps the group, the
-`Server` account, and that membership automatically on startup — see
+Federation Hub visibility is set per user instead, on Federation Hub >
+**Users routing** (`raven/fedhub_routing.py`): an admin routes chosen local
+users to chosen partner servers, and that is the only way anything is
+federated. A routed user's traffic goes to its partners only, and a partner's
+data reaches only the users routed to it, through a hidden receive-only route
+group per partner (`raven-route-<hash>`). A partner with no routed users
+shares nothing in either direction, and anything the bridge can't put down to
+a routed partner is dropped. Inbound federated CoT is attributed to the
+protected, switched-off `Server` account (`RAVEN_FEDHUB_FEDERATE_USERNAME`),
+which is in no group; cot_parser never falls back to its groups or `__ANON__`.
+The old "Fed group" (`RAVEN_FEDHUB_FEDERATE_GROUP`, now ignored) is deleted by
+`remove_federate_group` in `app.py` at startup. See
 [Federation Hub integration](#federation-hub-integration) below for the rest
 of that pipeline.
 

@@ -20,6 +20,7 @@ from flask_security import auth_required, current_user
 from sqlalchemy.exc import IntegrityError
 
 from raven.blueprints.raven_api.api import paginate, route_cot, search
+from raven import federation_visibility
 from raven.extensions import db, logger, socketio
 from raven.functions import (
     cot_type_to_2525c,
@@ -87,6 +88,8 @@ def _optional_float(value):
 @auth_required()
 def get_markers():
     query = db.session.query(Marker)
+    visibility = federation_visibility.for_request()
+    query = visibility.apply(query, visibility.marker_clause())
     for field in ("uid", "affiliation", "callsign"):
         query = search(query, Marker, field)
     return paginate(query)

@@ -33,7 +33,7 @@ from flask_security.utils import verify_password
 from sqlalchemy import String, Text, Unicode, UnicodeText
 
 import raven
-from raven import cert_revocation
+from raven import cert_revocation, federation_visibility
 from raven.admin_view import is_admin_viewer, is_full_admin, viewer_areas
 from raven.audit import record_audit_event
 from raven.cert_validity import resolve_cert_days
@@ -475,6 +475,8 @@ def ravenclear_apk():
 @auth_required()
 def query_cot():
     query = db.session.query(CoT)
+    visibility = federation_visibility.for_request()
+    query = visibility.apply(query, visibility.sender_clause(CoT.sender_uid))
     for field in ("how", "type", "sender_callsign", "sender_uid"):
         query = search(query, CoT, field)
     return paginate(query, CoT)
@@ -484,6 +486,8 @@ def query_cot():
 @auth_required()
 def query_alerts():
     query = db.session.query(Alert)
+    visibility = federation_visibility.for_request()
+    query = visibility.apply(query, visibility.sender_clause(Alert.sender_uid))
     for field in ("uid", "sender_uid", "alert_type"):
         query = search(query, Alert, field)
     return paginate(query, Alert)
@@ -493,6 +497,8 @@ def query_alerts():
 @auth_required()
 def query_points():
     query = db.session.query(Point)
+    visibility = federation_visibility.for_request()
+    query = visibility.apply(query, visibility.sender_clause(Point.device_uid))
     if request.args.get("uid") or request.args.get("callsign"):
         # Points of the device(s) matching the EUD filters
         query = query.join(EUD, EUD.uid == Point.device_uid)
@@ -504,17 +510,19 @@ def query_points():
 @api_blueprint.route("/api/eud", methods=["GET"])
 @auth_required()
 def get_euds():
+    visibility = federation_visibility.for_request()
     if request.args.get("all"):
-        euds = (
-            db.session.query(EUD)
-            .filter(EUD.uid.isnot(None), EUD.uid != "", EUD.callsign.isnot(None), EUD.callsign != "")
-            .all()
-        )
+        euds = visibility.apply(
+            db.session.query(EUD).filter(
+                EUD.uid.isnot(None), EUD.uid != "", EUD.callsign.isnot(None), EUD.callsign != ""
+            ),
+            visibility.eud_clause(),
+        ).all()
         return jsonify([{"uid": eud.uid, "callsign": eud.callsign} for eud in euds])
 
     from raven.models.user import User
 
-    query = db.session.query(EUD)
+    query = visibility.apply(db.session.query(EUD), visibility.eud_clause())
     query = search(query, EUD, "callsign")
     query = search(query, EUD, "uid")
     if request.args.get("username"):
@@ -566,8 +574,9 @@ def get_map_state():
     if not app.config.get("RAVEN_MAP_ENABLE", True):
         return _error(gettext("The map is turned off on this server"), 404)
     try:
+        visibility = federation_visibility.for_request()
         euds = []
-        for eud in db.session.query(EUD).all():
+        for eud in visibility.apply(db.session.query(EUD), visibility.eud_clause()).all():
             data = eud.to_json()
             last_point = (
                 db.session.query(Point)
@@ -582,11 +591,18 @@ def get_map_state():
         # The CoT columns hold naive UTC
         now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
-        def live(model):
-            rows = db.session.query(model).join(CoT, CoT.id == model.cot_id).filter(CoT.stale >= now).all()
-            return [row.to_json() for row in rows]
+        def live(model, clause):
+            query = db.session.query(model).join(CoT, CoT.id == model.cot_id).filter(CoT.stale >= now)
+            return [row.to_json() for row in visibility.apply(query, clause).all()]
 
-        return jsonify({"euds": euds, "markers": live(Marker), "rb_lines": live(RBLine), "casevacs": live(CasEvac)})
+        return jsonify(
+            {
+                "euds": euds,
+                "markers": live(Marker, visibility.marker_clause()),
+                "rb_lines": live(RBLine, visibility.sender_clause(RBLine.sender_uid)),
+                "casevacs": live(CasEvac, visibility.sender_clause(CasEvac.sender_uid)),
+            }
+        )
     except BaseException as e:
         logger.error(f"Failed to build the map state: {e}")
         logger.debug(traceback.format_exc())
