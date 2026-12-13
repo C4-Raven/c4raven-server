@@ -14,10 +14,12 @@ An admin routes chosen local users to chosen partners (the Federation Hub page's
 Users routing is the only way to federate (the old "Fed group" is gone): the bridge sends
 nothing from unrouted users and drops inbound events that don't come from a partner with
 routed users. So a partner with no routed users shares nothing either way. It has no route
-group and keeps the admin's share filter, plus, while any partner has routed users, a block
-on ROUTED_MARKER, which every event the bridge sends carries, as defence in depth: routed
-users reach only the partners they're routed to (enforce_routing). With no routes anywhere
-the policy is left as the admin made it (the bridge sends nothing anyway).
+group and keeps the admin's share filter plus, always (routes or not), a block on
+ROUTED_MARKER, which every event the bridge sends carries, as defence in depth: routed users
+reach only the partners they're routed to (enforce_routing). The block stays when the last
+route goes, so events the bridge still tags by a route just removed (its route cache, its
+outbound queue) reach no partner, and a partner's routed share is never relaxed: once it has
+no routed users it keeps that share plus the block, which lets nothing through.
 """
 
 import hashlib
@@ -25,10 +27,10 @@ import re
 
 ROUTE_PREFIX = "raven-route-"
 
-# Every outbound event from a routed user also carries this name. While any partner has
-# routed users, every partner WITHOUT routed users gets it added to the blocked side of its
-# share filter, so routed users reach only the partners they're routed to; with no routes at
-# all nothing carries it and nothing blocks it. It shares the route prefix, so it's reserved,
+# Every outbound event from a routed user also carries this name. Every partner WITHOUT
+# routed users gets it added to the blocked side of its share filter, whether or not any
+# partner has routed users, so routed users reach only the partners they're routed to, even
+# just after the last route goes. It shares the route prefix, so it's reserved,
 # hidden and dropped inbound wherever route tokens are, but it isn't a partner's token (see
 # is_partner_token) and no group is ever named after it.
 ROUTED_MARKER = ROUTE_PREFIX + "routed"
@@ -93,7 +95,7 @@ def _spec(spec):
 
 def with_marker(spec):
     """An admin's share filter for a partner without routed users, made to also block
-    ROUTED_MARKER (routed users' traffic) while routes exist. Any other filter type (the
+    ROUTED_MARKER (routed users' traffic). Any other filter type (the
     "none" placeholder) comes back as it is."""
     ftype, allowed, disallowed = _spec(spec)
     if ROUTED_MARKER in disallowed:
@@ -122,22 +124,15 @@ def without_marker(spec):
     return {"type": ftype, "allowed": allowed, "disallowed": disallowed}
 
 
-def _left_over_routed_share(spec):
-    """A routed share (allowed [one partner's token]) on a partner that has no routed users
-    now: its last routed user went while the hub was down, or its id changed. It lets nothing
-    through, so it goes back to "allGroups"."""
-    ftype, allowed, disallowed = _spec(spec)
-    return ftype == FILTER_ALLOWED and len(allowed) == 1 and is_partner_token(allowed[0]) and not disallowed
-
-
 def enforce_routing(policy, own_uid, routed_partner_ids):
     """The policy with every own -> partner share rule as Users routing needs it.
 
     ``routed_partner_ids``: the partners with routed users (ids not in the policy are
-    ignored). With none, every filter is the admin's again: ROUTED_MARKER is taken off and a
-    left-over routed share goes back to "allGroups", as on a hub that never had routing. With
-    some, a routed partner's rules become :func:`routed_share` (created if missing) and every
-    other partner's existing share rule is the admin's filter :func:`with_marker`.
+    ignored). A routed partner's rules become :func:`routed_share` (created if missing) and
+    every other partner's existing share rule is its filter :func:`with_marker`, routes or
+    not. A partner whose last routed user went keeps its routed share, so with the marker
+    blocked it lets nothing through: never "allGroups", even with no routes left, as events
+    the bridge tagged by the old routes may still be on their way.
 
     Pure: returns ``(new policy, changed)`` with ``policy`` itself untouched. A policy
     without the hub's own CA node comes back unchanged.
@@ -162,11 +157,7 @@ def enforce_routing(policy, own_uid, routed_partner_ids):
             elif current is None:
                 continue
             else:
-                wanted = without_marker(current)
-                if _left_over_routed_share(wanted):
-                    wanted = dict(fp.ALL_GROUPS)
-                if routed:
-                    wanted = with_marker(wanted)
+                wanted = with_marker(without_marker(current))
             if current != wanted:
                 fp.set_rule(policy, own, node, wanted)
                 changed = True
@@ -250,7 +241,9 @@ def apply_routes_to_policy(policy, own_uid, partner_id, has_routes, previous_id=
 def share_drift(policy, own_uid, routed_partner_ids):
     """Ids of the partners whose share rules aren't what :func:`enforce_routing` would make
     them while routes exist (e.g. the policy was edited in the hub's own console). Empty
-    when no partner in the policy has routed users."""
+    when no partner in the policy has routed users: the bridge then sends nothing at all, so
+    a missing marker (a hub policy last written before Users routing) exposes nothing, and
+    the next policy write adds it."""
     from raven import fedhub_partners as fp
 
     own = fp.own_node(policy, own_uid) if (policy and own_uid) else None
@@ -373,7 +366,7 @@ def rename_partner_routes(old_id, new_id):
 def forget_user(user_id):
     """Drops a user's routes ahead of deleting the user (staged; the foreign key cascades too,
     but the partners left without routed users need their route group dropped and, once
-    committed, their share filter put back: see federation_hub_api.release_unrouted_partners).
+    committed, their share rules re-applied: see federation_hub_api.release_unrouted_partners).
     Returns those partners' ids."""
     from raven.extensions import db
 

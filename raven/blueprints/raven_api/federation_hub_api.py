@@ -1272,10 +1272,12 @@ def _requested_user_ids(data):
 
 
 def release_unrouted_partners(partner_ids):
-    """Puts back the share filter of partners whose last routed user was deleted (see
-    fedhub_routing.forget_user; the routes are already gone from the database). Never raises:
-    with the hub down it's logged, and the partner shows the filter_not_all_groups problem
-    until an admin changes its routing or share setting."""
+    """Re-applies Users routing to the hub policy after a deleted user was the last routed
+    user of ``partner_ids`` (see fedhub_routing.forget_user; the routes are already gone from
+    the database). Those partners keep their routed share with ROUTED_MARKER blocked
+    (fedhub_routing.enforce_routing), so they get nothing, not even events the bridge still
+    tags by the old routes. Never raises: with the hub down it's logged, and their routed
+    share stays as it was (it only lets through events tagged for them)."""
     if not partner_ids:
         return
     try:
@@ -1284,15 +1286,14 @@ def release_unrouted_partners(partner_ids):
             known = client.known_cas()
             own = _require_own(known)
             previous = _require_policy(client)
-            # The routes as they are now (someone may have routed users to them since); with no
-            # routes left anywhere this also lifts the block on routed users' traffic
+            # The routes as they are now (someone may have routed users to them since)
             policy, changed = routing.enforce_current(previous, own["uid"])
             if changed:
                 fp.apply_policy(client, policy, previous, logger, own_uid=own["uid"])
     except Exception as e:  # noqa: BLE001 -- the user is deleted whatever the hub says
         message = e.message if isinstance(e, fp.PartnerError) else str(e)
         logger.error(
-            f"Federation Hub: couldn't put back the share setting of {', '.join(partner_ids)} "
+            f"Federation Hub: couldn't update the share setting of {', '.join(partner_ids)} "
             f"after its last routed user was deleted: {message}"
         )
         logger.debug(traceback.format_exc())

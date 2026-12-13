@@ -12,6 +12,10 @@ Federation Hub > Users routing.** Nothing is routed automatically on upgrade.
   partner's data reaches only the users routed to it.
 - A partner with no routed users shares nothing in either direction: we send it
   nothing, and nothing it sends reaches anyone here.
+- The hub's share rule for every partner without routed users always blocks routed
+  users' data, even when nobody is routed anywhere, and a partner whose last routed
+  user is removed (or deleted) is never opened back up to "Everything". Events the
+  bridge already tagged for a route just removed reach no partner.
 - Data from a partner Raven can't identify (for example while Federation Hub's admin
   API is down) is dropped rather than delivered.
 - The "Fed group" is deleted at startup, with its memberships and its mission and data

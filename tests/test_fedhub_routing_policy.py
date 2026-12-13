@@ -32,6 +32,10 @@ from tests.test_fedhub_user_routes import (  # noqa: F401 (fixtures)
     uid_of,
 )
 
+MARKED = {"type": "disallowed", "allowed": [], "disallowed": [ROUTED_MARKER]}
+# PARTNER's share once its last routed user went: its routed share plus the marker block
+LEFT_OVER = {"type": "allowedAndDisallowed", "allowed": [route_token(PARTNER)], "disallowed": [ROUTED_MARKER]}
+
 ROUTED_UID = "ANDROID-routed"
 UNROUTED_UID = "ANDROID-unrouted"
 T1, T2, T3 = "2026-11-11T07:53:00.950Z", "2026-11-11T07:54:00.950Z", "2026-11-11T07:55:00.950Z"
@@ -117,13 +121,25 @@ def test_marker_merges_with_admin_filters():
         "Y", ROUTED_MARKER]
 
 
-def test_no_routes_leaves_the_policy_exactly_as_it_was():
-    policy, _, _ = three_partners()
-    same, changed = routing.enforce_routing(policy, OWN["uid"], set())
-    assert not changed and same == policy
+def test_no_routes_still_blocks_the_marker():
+    # With no routes the admin's filters stay, plus the marker block: nothing the bridge sends
+    # (every event carries ROUTED_MARKER) reaches any partner
+    policy, vpn_out, tak = three_partners()
+    marked, changed = routing.enforce_routing(policy, OWN["uid"], set())
+    assert changed
+    assert raw_share(marked, PARTNER) == [MARKED]
+    assert raw_share(marked, vpn_out) == [MARKED]
+    assert raw_share(marked, tak) == [
+        {"type": "allowedAndDisallowed", "allowed": ["Cyan"], "disallowed": [ROUTED_MARKER]}]
+    assert deliveries(marked, ["Cyan", route_token(PARTNER), ROUTED_MARKER]) == set()
+    again, changed = routing.enforce_routing(marked, OWN["uid"], set())
+    assert not changed and again == marked
     # Orphan routes (partners not in the policy) don't count
-    same, changed = routing.enforce_routing(policy, OWN["uid"], {"gone"})
-    assert not changed and same == policy
+    same, _ = routing.enforce_routing(policy, OWN["uid"], {"gone"})
+    assert same == marked
+    # Nothing to flag: no routes, no drift (whether or not the marker is there yet)
+    assert routing.share_drift(marked, OWN["uid"], set()) == set()
+    assert routing.share_drift(policy, OWN["uid"], set()) == set()
 
 
 def test_enforce_routes_and_marks_then_unwinds():
@@ -136,9 +152,25 @@ def test_enforce_routes_and_marks_then_unwinds():
         {"type": "allowedAndDisallowed", "allowed": ["Cyan"], "disallowed": [ROUTED_MARKER]}]
     again, changed = routing.enforce_routing(routed, OWN["uid"], {PARTNER})
     assert not changed and again == routed
-    # Last route gone: back to exactly what it was
+    assert routing.share_drift(routed, OWN["uid"], {PARTNER}) == set()
+    # Last route gone: the marker stays blocked everywhere and PARTNER's routed share isn't
+    # relaxed (it gains the block), so events still tagged by the old route reach nobody
     back, changed = routing.enforce_routing(routed, OWN["uid"], set())
-    assert changed and back == policy
+    assert changed
+    assert raw_share(back, PARTNER) == [LEFT_OVER]
+    assert raw_share(back, vpn_out) == raw_share(routed, vpn_out)
+    assert raw_share(back, tak) == raw_share(routed, tak)
+    assert deliveries(back, ["Cyan", route_token(PARTNER), ROUTED_MARKER]) == set()
+    assert deliveries(back, [route_token(PARTNER), ROUTED_MARKER]) == set()
+    assert routing.enforce_routing(back, OWN["uid"], set()) == (back, False)
+    assert routing.share_drift(back, OWN["uid"], set()) == set()
+    # ... and a left-over routed share isn't drift while other partners have routes either
+    other, _ = routing.enforce_routing(back, OWN["uid"], {tak})
+    assert raw_share(other, PARTNER) == [LEFT_OVER]
+    assert routing.share_drift(other, OWN["uid"], {tak}) == set()
+    # Routing users to it again puts its routed share back
+    rerouted, _ = routing.enforce_routing(back, OWN["uid"], {PARTNER})
+    assert rerouted == routed
 
 
 def test_enforce_without_own_node_is_a_no_op():
@@ -201,7 +233,7 @@ def test_routed_user_only_in_anon_reaches_its_partners(monkeypatch):
 def test_zero_routes_shares_nothing(monkeypatch):
     policy, vpn_out, tak = three_partners()
     enforced, changed = routing.enforce_routing(policy, OWN["uid"], set())
-    assert not changed
+    assert changed and deliveries(enforced, [ROUTED_MARKER]) == set()
     bridge = _bridge(monkeypatch, routes={})
     for uid in (UNROUTED_UID, ROUTED_UID, "raven-federate"):
         for group, t in (("Cyan", T1), ("Fed", T2), ("__ANON__", T3)):
@@ -313,7 +345,6 @@ def test_inbound_with_no_target_groups_is_not_routed_by_cot_parser(app, monkeypa
 
 
 VPN_OUT = "VPN Server_7399fa0c-cbaa-40b6-9c3c-3184959715e5"
-MARKED = {"type": "disallowed", "allowed": [], "disallowed": [ROUTED_MARKER]}
 
 
 def _route_alice(full_app, admin, hub):
@@ -337,10 +368,11 @@ def test_routing_marks_other_partners_and_hides_it(full_app, admin, hub, no_rabb
         {"type": "allowedAndDisallowed", "allowed": ["Ops"], "disallowed": [ROUTED_MARKER]}]
     routes = admin.get("/api/fedhub/user_routes").json
     assert next(p for p in routes["partners"] if p["id"] == VPN_OUT)["share"]["type"] == "allowed"
-    # Last routed user gone: every marker goes
+    # Last routed user gone: every marker stays and PARTNER isn't opened up
     assert put_routes(admin, PARTNER, []).status_code == 200
-    assert raw_share(hub.active, VPN_OUT) == [{"type": "allowed", "allowed": ["Ops"], "disallowed": []}]
-    assert raw_share(hub.active, PARTNER) == [fp.ALL_GROUPS]
+    assert raw_share(hub.active, VPN_OUT) == [
+        {"type": "allowedAndDisallowed", "allowed": ["Ops"], "disallowed": [ROUTED_MARKER]}]
+    assert raw_share(hub.active, PARTNER) == [LEFT_OVER]
 
 
 def test_advanced_save_and_activate_keeps_routing(full_app, admin, hub, no_rabbit):
@@ -387,10 +419,39 @@ def test_core_policy_save_keeps_routing(full_app, admin, hub, no_rabbit, monkeyp
     assert raw_share(sent[0], VPN_OUT) == [MARKED]
 
 
-def test_removing_the_routed_partner_unmarks_the_others(full_app, admin, hub, no_rabbit):
+def test_removing_the_routed_partner_keeps_the_others_marked(full_app, admin, hub, no_rabbit):
     _route_alice(full_app, admin, hub)
     assert admin.delete(f"/api/fedhub/partners/{PARTNER}?keep_ca=1").status_code == 200
-    assert raw_share(hub.active, VPN_OUT) == [fp.ALL_GROUPS]
+    assert raw_share(hub.active, VPN_OUT) == [MARKED]
+
+
+def test_removing_the_last_route_leaks_to_no_partner(full_app, admin, hub, no_rabbit):
+    # The bridge may still tag alice's events by her old route for a while (route cache,
+    # outbound queue): with no routes left, the policy the hub has must still deliver them
+    # to nobody
+    _route_alice(full_app, admin, hub)
+    old_tags = ["Cyan", route_token(PARTNER), ROUTED_MARKER]
+    assert deliveries(hub.active, old_tags) == {PARTNER}
+    assert put_routes(admin, PARTNER, []).status_code == 200
+    assert raw_share(hub.active, PARTNER) == [LEFT_OVER]
+    assert raw_share(hub.active, VPN_OUT) == [MARKED]
+    assert deliveries(hub.active, old_tags) == set()
+    overview = admin.get("/api/fedhub/overview").json
+    assert all(routing.ROUTING_DRIFT not in p["problems"] for p in overview["partners"])
+    assert admin.post("/api/fedhub/repair").json["changed"] is False
+
+
+def test_deleting_the_last_routed_user_leaks_to_no_partner(full_app, admin, hub, no_rabbit):
+    from tests.test_fedhub_user_routes import _delete_user
+
+    _route_alice(full_app, admin, hub)
+    old_tags = [route_token(PARTNER), ROUTED_MARKER]
+    assert _delete_user(admin, "alice").json["success"]
+    assert raw_share(hub.active, PARTNER) == [LEFT_OVER]
+    assert raw_share(hub.active, VPN_OUT) == [MARKED]
+    assert deliveries(hub.active, old_tags) == set()
+    overview = admin.get("/api/fedhub/overview").json
+    assert all(routing.ROUTING_DRIFT not in p["problems"] for p in overview["partners"])
 
 
 def test_edits_outside_raven_are_flagged_and_repaired(full_app, admin, hub, no_rabbit):

@@ -35,6 +35,9 @@ from tests.test_fedhub_partners import (  # noqa: F401 (app, hub, admin are fixt
 PARTNER = OTHER["uid"]  # the live policy's "VPN" partner (CA node vpn-node only)
 TOKEN = routing.route_token(PARTNER)
 ROUTED = {"type": "allowed", "allowed": [TOKEN], "disallowed": []}
+# A partner's share once its last routed user went: the routed share, plus the block on what
+# routed users send (fedhub_routing.ROUTED_MARKER), so it lets nothing through
+LEFT_OVER = routing.with_marker(ROUTED)
 
 
 # --- helpers ------------------------------------------------------------------------------
@@ -180,24 +183,26 @@ def test_apply_routes_creates_missing_share_rule():
     assert changed and share_filters(new, PARTNER) == {"vpn-node": ROUTED}
 
 
-def test_removing_last_route_restores_all_groups_only_for_our_filter():
+def test_removing_last_route_never_opens_the_share_filter():
     policy, pid = two_node_policy()
+    left_over = routing.with_marker(routing.routed_share(pid))
     routed, _ = routing.apply_routes_to_policy(policy, OWN["uid"], pid, True)
-    restored, changed = routing.apply_routes_to_policy(routed, OWN["uid"], pid, False)
-    assert changed and all(f == fp.ALL_GROUPS for f in share_filters(restored, pid).values())
+    unrouted, changed = routing.apply_routes_to_policy(routed, OWN["uid"], pid, False)
+    assert changed and all(f == left_over for f in share_filters(unrouted, pid).values())
 
-    # The admin's own filter is left alone
+    # The admin's own filter is kept, with the marker blocked
     custom = copy.deepcopy(routed)
     own = fp.own_node(custom, OWN["uid"])
     entry = fp.find_entry(custom, OWN["uid"], pid)
     fp.set_rule(custom, own, entry["ca_node"], {"type": "allowed", "allowed": ["Ops"], "disallowed": []})
     kept, changed = routing.apply_routes_to_policy(custom, OWN["uid"], pid, False)
     filters = share_filters(kept, pid)
-    assert filters[entry["ca_node"]["id"]]["allowed"] == ["Ops"]
-    assert filters[entry["outgoing"]["id"]] == fp.ALL_GROUPS
-    # A partner that never had routes is unchanged
+    assert filters[entry["ca_node"]["id"]] == {
+        "type": "allowedAndDisallowed", "allowed": ["Ops"], "disallowed": [routing.ROUTED_MARKER]}
+    assert filters[entry["outgoing"]["id"]] == left_over
+    # A partner that never had routes keeps its filter, with the marker blocked
     untouched, changed = routing.apply_routes_to_policy(policy, OWN["uid"], pid, False)
-    assert not changed and untouched == policy
+    assert all(f == routing.with_marker(fp.ALL_GROUPS) for f in share_filters(untouched, pid).values())
 
 
 def test_restore_after_id_change_recognises_previous_token():
@@ -210,7 +215,9 @@ def test_restore_after_id_change_recognises_previous_token():
     moved, changed = routing.apply_routes_to_policy(routed, OWN["uid"], pid, True, previous_id="old-id")
     assert changed and all(f == routing.routed_share(pid) for f in share_filters(moved, pid).values())
     cleared, _ = routing.apply_routes_to_policy(routed, OWN["uid"], pid, False, previous_id="old-id")
-    assert all(f == fp.ALL_GROUPS for f in share_filters(cleared, pid).values())
+    assert all(
+        f == routing.with_marker(routing.routed_share("old-id")) for f in share_filters(cleared, pid).values()
+    )
 
 
 def test_apply_routes_errors():
@@ -313,12 +320,12 @@ def test_put_routes_users_and_applies_share_filter(full_app, admin, hub):
     assert len(hub.paths("POST /saveFederationPolicy")) == calls
 
 
-def test_put_empty_restores_filter_and_drops_group(full_app, admin, hub):
+def test_put_empty_shares_nothing_and_drops_group(full_app, admin, hub):
     alice = uid_of(full_app, "alice")
     put_routes(admin, PARTNER, [alice])
     r = put_routes(admin, PARTNER, [])
     assert r.status_code == 200
-    assert share_filters(hub.active, PARTNER) == {"vpn-node": fp.ALL_GROUPS}
+    assert share_filters(hub.active, PARTNER) == {"vpn-node": LEFT_OVER}
     assert route_rows(full_app) == []
     assert route_group(full_app, PARTNER) == (None, [])
 
@@ -666,7 +673,7 @@ def no_rabbit(monkeypatch):
     return calls
 
 
-def test_deleting_the_last_routed_user_restores_the_share_filter(full_app, admin, hub, no_rabbit):
+def test_deleting_the_last_routed_user_shares_nothing(full_app, admin, hub, no_rabbit):
     alice, plain = uid_of(full_app, "alice"), uid_of(full_app, "plain")
     put_routes(admin, PARTNER, [alice, plain])
 
@@ -677,11 +684,12 @@ def test_deleting_the_last_routed_user_restores_the_share_filter(full_app, admin
     assert route_group(full_app, PARTNER)[1] == [("alice", "OUT", True)]
 
     # The last one: no routes, no route group (the bridge would deliver the partner's data
-    # to that empty group), and the partner shares everything again
+    # to that empty group), and the partner's share now lets nothing through (not even events
+    # the bridge still tags by the old route)
     assert _delete_user(admin, "alice").json["success"]
     assert route_rows(full_app) == []
     assert route_group(full_app, PARTNER) == (None, [])
-    assert share_filters(hub.active, PARTNER) == {"vpn-node": fp.ALL_GROUPS}
+    assert share_filters(hub.active, PARTNER) == {"vpn-node": LEFT_OVER}
 
 
 def test_deleting_the_last_routed_user_with_the_hub_down(full_app, admin, hub, no_rabbit, caplog):
@@ -694,7 +702,7 @@ def test_deleting_the_last_routed_user_with_the_hub_down(full_app, admin, hub, n
         r = _delete_user(admin, "alice")
     assert r.json["success"]
     assert route_rows(full_app) == [] and route_group(full_app, PARTNER) == (None, [])
-    assert any("put back the share setting" in rec.getMessage() for rec in caplog.records)
+    assert any("update the share setting" in rec.getMessage() for rec in caplog.records)
 
     # The filter left behind shares nothing, which is what a partner nobody is routed to
     # does anyway: not a problem ...
@@ -702,9 +710,9 @@ def test_deleting_the_last_routed_user_with_the_hub_down(full_app, admin, hub, n
     assert share_filters(hub.active, PARTNER) == {"vpn-node": ROUTED}
     partner = next(p for p in admin.get("/api/fedhub/overview").json["partners"] if p["id"] == PARTNER)
     assert partner["routed_users"] == 0 and "filter_not_all_groups" not in partner["problems"]
-    # ... and the next routing change for it puts the filter back
+    # ... and the next routing change for it adds the marker block
     assert put_routes(admin, PARTNER, []).status_code == 200
-    assert share_filters(hub.active, PARTNER) == {"vpn-node": fp.ALL_GROUPS}
+    assert share_filters(hub.active, PARTNER) == {"vpn-node": LEFT_OVER}
 
 
 def test_put_unbinds_removed_users_live(full_app, admin, hub, no_rabbit):
