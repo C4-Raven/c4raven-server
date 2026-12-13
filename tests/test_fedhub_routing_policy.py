@@ -674,6 +674,9 @@ def test_migration_keeps_the_fed_group_for_members_with_no_other_group(app):
     with app.app_context():
         ops_id = _group("Ops").id
         _group("Fed group (removed)")
+        fed = db.session.get(Group, group_id)
+        fed.locked, fed.auto_join = True, True
+        db.session.commit()
     # Only sends in the Fed group (it'd publish to __ANON__ without it)
     _add_member(app, group_id, "lonely-in")
     # Sends in Ops but reads only the Fed group (it'd read __ANON__ without it)
@@ -694,6 +697,8 @@ def test_migration_keeps_the_fed_group_for_members_with_no_other_group(app):
         kept = db.session.get(Group, group_id)
         assert kept.name == "Fed group (removed) 2" and kept.type == "SYSTEM"
         assert "no longer federates" in kept.description
+        # Admins can regroup its members, and new accounts don't join it
+        assert kept.locked is False and kept.auto_join is False
         members = sorted(
             (m.user.username, m.direction) for m in GroupUser.query.filter_by(group_id=group_id)
         )

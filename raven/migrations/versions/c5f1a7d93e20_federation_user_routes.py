@@ -46,6 +46,8 @@ _groups = sa.table(
     sa.column("name", sa.String),
     sa.column("type", sa.String),
     sa.column("description", sa.String),
+    sa.column("locked", sa.Boolean),
+    sa.column("auto_join", sa.Boolean),
 )
 _groups_users = sa.table(
     "groups_users",
@@ -167,7 +169,8 @@ def retire_federate_group(conn=None):
     conn.execute(
         sa.update(_groups)
         .where(_groups.c.id == group_id)
-        .values(name=new_name, description=KEPT_DESCRIPTION)
+        # Unlocked, so admins can move its members on the Groups page; no new accounts join it
+        .values(name=new_name, description=KEPT_DESCRIPTION, locked=False, auto_join=False)
     )
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     details = (
