@@ -134,12 +134,18 @@ class VideoStream(db.Model):
         )
         return out
 
-    def to_marti_json(self, user):
+    def to_marti_json(self, user, rtsp=False):
+        """One TAK Server FeedV2 connection. The feed URL is HLS over HTTPS with the caller's
+        token, except with ``rtsp`` (TAKX): its player stalls on HLS but plays the plain
+        rtsp:// stream, so it gets that instead."""
         url = urlsplit(request.url_root)
         host = url.hostname
         if url.scheme == "https" and url.port and url.port != 443:
             host = f"{host}:{url.port}"
         stream_url = f"https://{host}/hls/{self.browser_path}/index.m3u8"
+        play_url = f"{stream_url}?jwt={user.get_auth_token()}"
+        if rtsp:
+            stream_url = play_url = f"rtsp://{url.hostname}:{self.port or 8554}/{(self.path or '').lstrip('/')}"
 
         stream_uuid = self.uid or str(uuid.uuid4())
         alias = self.alias or self.path
@@ -147,7 +153,7 @@ class VideoStream(db.Model):
             "uuid": stream_uuid,
             "active": True,
             "alias": alias,
-            "url": f"{stream_url}?jwt={user.get_auth_token()}",
+            "url": play_url,
             "order": 0,
             "macAddress": self.preferred_mac_address,
             "roverPort": str(self.rover_port) if self.rover_port is not None else "-1",

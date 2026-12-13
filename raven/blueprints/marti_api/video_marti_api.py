@@ -132,6 +132,11 @@ def post_vcm():
     return "", 200
 
 
+def _is_takx(agent: str) -> bool:
+    """TAKX sends its Java runtime as User-Agent ("Java/17.0.8.1"); ATAK sends okhttp."""
+    return "TAKX" in agent or agent.startswith("Java/")
+
+
 @video_marti_api.route("/Marti/vcm", methods=["GET"])
 def get_vcm():
     try:
@@ -141,7 +146,7 @@ def get_vcm():
         # full rtsp:// URL in <address>. TAKX identifies as its Java runtime ("Java/17...").
         # ATAK and WinTAK combine the fields themselves and keep the bare host name.
         agent = request.headers.get("User-Agent") or ""
-        full_url = "iTAK" in agent or "TAKX" in agent or agent.startswith("Java/")
+        full_url = "iTAK" in agent or _is_takx(agent)
         feeds = []
         # Unauthenticated callers get no partner's feeds (raven.federation_visibility)
         visibility = federation_visibility.for_request()
@@ -196,7 +201,8 @@ def get_videos():
 
     visibility = federation_visibility.for_request()
     streams = db.session.execute(visibility.apply(select(VideoStream), visibility.video_clause())).scalars()
-    return jsonify({"videoConnections": [stream.to_marti_json(user) for stream in streams]})
+    rtsp = _is_takx(request.headers.get("User-Agent") or "")
+    return jsonify({"videoConnections": [stream.to_marti_json(user, rtsp=rtsp) for stream in streams]})
 
 
 def _protocol_of(url) -> str:

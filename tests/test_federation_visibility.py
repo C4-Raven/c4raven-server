@@ -368,3 +368,15 @@ def test_vcm_full_rtsp_url_for_itak_and_takx(world, monkeypatch, agent, full):
     assert all(a.startswith("rtsp://") for a in addresses) is full
     if full:
         assert all("/cam-local" in a or "cam-" in a for a in addresses)
+
+
+def test_api_video_gives_takx_rtsp(world, monkeypatch):
+    """TAKX's player stalls on HLS, so its FeedV2 url is the plain rtsp:// stream."""
+    _cert(monkeypatch, "routed")
+    client = world.test_client()
+    takx = client.get("/Marti/api/video", headers={"User-Agent": "Java/17.0.8.1"}).get_json()
+    atak = client.get("/Marti/api/video", headers={"User-Agent": "okhttp/4.12.0"}).get_json()
+    takx_urls = [f["url"] for c in takx["videoConnections"] for f in c["feeds"]]
+    atak_urls = [f["url"] for c in atak["videoConnections"] for f in c["feeds"]]
+    assert takx_urls and all(u.startswith("rtsp://") and ":8554/" in u for u in takx_urls)
+    assert atak_urls and all(u.startswith("https://") and "jwt=" in u for u in atak_urls)
