@@ -19,7 +19,7 @@
   <a href="https://www.instagram.com/c4ravenofficial/"><img src="https://img.shields.io/badge/Instagram-c4ravenofficial-E4405F?style=flat-square&logo=instagram&logoColor=white" alt="Instagram"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11–3.14">
-  <img src="https://img.shields.io/badge/Ubuntu-24.04%20%7C%2025.10-E95420?style=flat-square&logo=ubuntu&logoColor=white" alt="Ubuntu 24.04 | 25.10">
+  <img src="https://img.shields.io/badge/Ubuntu-24.04%20%7C%2025.10%20%7C%2026.04-E95420?style=flat-square&logo=ubuntu&logoColor=white" alt="Ubuntu 24.04 | 25.10 | 26.04">
 </p>
 
 <p align="center">
@@ -50,14 +50,15 @@ Raven is the security-hardened TAK (Team Awareness Kit) server behind
 | 📱 **Every TAK client** | ATAK, WinTAK, iTAK, TAKAware, TAKX, CloudTAK and PyTAK over TCP, TLS and UDP |
 | 📷 **One-scan onboarding** | QR-code enrollment, even for devices reaching the server by a bare VPN IP |
 | 🗂️ **Group isolation** | Groups decide who sees whom; data packages never leak between groups |
-| 🧩 **Device management** | ATAK plugin updates (including from a linked TAK.gov account), device profiles, remote clear |
+| 🧩 **Device management** | ATAK plugin updates (including from a linked TAK.gov account), device profiles, remote clear, a live online dot per user |
+| 📊 **Live dashboard** | CPU, memory, disk and network charts, with the last hour kept by the server |
 | 🎥 **Video built in** | Streaming and recording through MediaMTX, playable in the browser |
 | 🌐 **Federation ready** | Link to other Raven and TAK servers through Federation Hub, managed from the web UI |
 
 ## Install
 
 Follow [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup).
-It installs on Ubuntu 24.04 or 25.10 with one command, from a `.deb`, on
+It installs on Ubuntu 24.04, 25.10 or 26.04 with one command, from a `.deb`, on
 Rocky / RHEL 9, or with no internet. You need at least **20 GB free disk**
 and 4 GB of memory.
 
