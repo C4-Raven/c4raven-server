@@ -195,12 +195,20 @@ ADMIN_SKIPPED_VIEWS = frozenset(
         "set_language",
         # Network page: the range check the editor runs as the admin types (changes nothing)
         "preview_network",
+        # Meshtastic USB gateway: the page's once-a-second relay exchange (opening and closing
+        # the relay are logged)
+        "relay_exchange",
+        "relay_hello",
     )
 )
 
 # Readable labels by view function name, optionally by method. Anything missing falls back to
 # "METHOD /path". Stored as written, in English, so the trail reads the same for every viewer.
 ADMIN_ACTION_LABELS = {
+    # Meshtastic USB gateway
+    "relay_open": "Connected a Meshtastic USB gateway",
+    "relay_close": "Disconnected a Meshtastic USB gateway",
+    "relay_setup": "Set up a Meshtastic radio for the USB gateway",
     # Users
     "create_user": "Created user",
     "delete_user": "Deleted user",

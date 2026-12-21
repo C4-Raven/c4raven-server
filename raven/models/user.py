@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import sqlalchemy.exc
 from flask import current_app
 from flask_security.models import fsqla_v3 as fsqla
@@ -27,6 +29,45 @@ _ACCOUNT = (
     "id", "username", "active", "site_access", "last_login_at", "current_login_at",
     "last_login_ip", "current_login_ip", "email", "login_count", "cert_validity_days",
 )  # fmt: skip
+
+# A federated device is not connected to this server: it counts as online while its partner
+# keeps relaying it, i.e. it was heard in the last 10 minutes (the Network tab's "lost" limit,
+# raven.blueprints.raven_api.radio_api.LOST_S).
+FEDERATED_ONLINE_S = 600
+
+
+# A phone with no connection of its own whose paired Meshtastic radio carries it to a gateway
+# (euds.connection_transport "mesh", raven.radio_link.TRANSPORT_MESH, set by
+# MeshtasticController.note_phone_on_mesh) is online while it is heard: a few missed mesh PLIs
+# (raven.radio_link.MESH_ONLINE_S).
+MESH_TRANSPORT = "mesh"
+MESH_ONLINE_S = 900
+
+
+def _heard_within(eud, seconds, columns=("last_rx_at", "last_event_time")):
+    heard = [t for t in (getattr(eud, c, None) for c in columns) if t is not None]
+    if not heard:
+        return False
+    last = max(t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in heard)
+    return (datetime.now(timezone.utc) - last).total_seconds() <= seconds
+
+
+def _on_mesh(eud):
+    return not eud.federated_from and eud.connection_transport == MESH_TRANSPORT
+
+
+def _eud_online(eud):
+    """A local device: connected now, or heard over the mesh lately. A federated one: heard
+    recently and not marked offline."""
+    if not eud.federated_from:
+        if eud.last_status == "Connected":
+            return True
+        # euds.mesh_rx_at (feat/mesh-serial): when the mesh last carried it
+        return _on_mesh(eud) and _heard_within(eud, MESH_ONLINE_S, ("mesh_rx_at",))
+    if eud.last_status == "Disconnected":
+        return False
+    return _heard_within(eud, FEDERATED_ONLINE_S)
+
 
 # JSON key -> (relationship, method rendering each item)
 _RELATED = {
@@ -87,7 +128,23 @@ class User(db.Model, fsqla.FsUserMixin):
         account["protected"] = self.username in protected
         for key, (collection, method) in _RELATED.items():
             account[key] = each(getattr(self, collection), method)
+        account.update(self._presence())
         return account
+
+    def _presence(self):
+        """For the Users page: whether any of the account's devices is connected now (and whether
+        only over the mesh), and the
+        Federation Hub partner its devices came from (federated accounts only)."""
+        euds = list(self.euds or [])
+        federated = next((e for e in euds if e.federated_from), None)
+        online = [e for e in euds if _eud_online(e)]
+        return {
+            "online": bool(online),
+            # online only through Meshtastic (no LTE): the Users page says so next to the dot
+            "online_via_mesh": bool(online) and all(_on_mesh(e) and e.last_status != "Connected" for e in online),
+            "federated_from": federated.federated_from if federated else None,
+            "federated_from_name": federated.federated_from_name() if federated else None,
+        }
 
     def to_json(self):
         return self.serialize()

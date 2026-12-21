@@ -10,6 +10,7 @@ routes the event to its recipients through the ``groups``, ``dms`` and ``mission
 Run as the ``cot_parser`` console script (systemd unit cot_parser.service).
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -19,6 +20,8 @@ import sys
 import time
 import traceback
 import uuid
+import zlib
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from logging.handlers import TimedRotatingFileHandler
 from urllib.parse import quote
@@ -33,9 +36,9 @@ from bs4 import BeautifulSoup
 from flask import Flask, jsonify
 from flask_security import SQLAlchemyUserDatastore
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
-from raven import metrics
+from raven import mesh_chunks, metrics, radio_link
 from raven.config_file import write_default_config
 from raven.cot_sharing import parse_fileshare  # noqa: F401  (re-exported, other modules import it from here)
 from raven.db_upsert import insert_ignore
@@ -224,8 +227,79 @@ def _scalar(value) -> float:
     return float(item() if item is not None else value)
 
 
+def _came_from_mesh(eud) -> bool:
+    """A device whose traffic reaches the server over Meshtastic right now (a Meshtastic node, or
+    a phone heard only through its paired radio): don't send its positions and chat back onto
+    the mesh they came from."""
+    return eud.platform == "Meshtastic" or eud.connection_transport == radio_link.TRANSPORT_MESH
+
+
 def _compress(text) -> bytes:
     return unishox2.compress(text or "")[0]
+
+
+def _plain(text) -> bytes:
+    """TAKPacket text, uncompressed (is_compressed false): what Raven chunks carry."""
+    return (text or "").encode("utf-8")
+
+
+def _compressed_copy(tak_packet):
+    """The over-the-air form of a TAKPacket: radios expect it compressed and hand the phone a
+    decompressed copy; an uncompressed one arriving over LoRa is rejected by the firmware."""
+    packet = atak_pb2.TAKPacket()
+    packet.CopyFrom(tak_packet)
+    packet.is_compressed = True
+    for message, field in (
+        (packet.contact, "callsign"),
+        (packet.contact, "device_callsign"),
+        (packet.chat, "message"),
+        (packet.chat, "to"),
+        (packet.chat, "to_callsign"),
+    ):
+        value = getattr(message, field, b"")
+        if value:
+            setattr(message, field, _compress(value.decode("utf-8", "replace")))
+    return packet
+
+
+# A TAKPacket bigger than this goes out as Raven chunks (portnum 256) instead of one packet
+_MAX_SINGLE_TAK = 200
+# A PLI that moved less than this is no news: it waits for the regular interval
+_PLI_MOVED_M = 15
+
+# Map items onto the mesh (CoTController._share_with_mesh): a TAKPacket whose detail is the whole
+# <event> zlib-deflated, in Raven chunks. The Raven Mesh plugin inflates at most
+# MESH_DETAIL_INFLATED_MAX bytes, and a deflated item over MESH_DETAIL_MAX is too much airtime.
+MESH_DETAIL_MAX = 2048
+MESH_DETAIL_INFLATED_MAX = 16384
+# The same item, unchanged, inside this window goes out once (WinTAK/ATAK resend it per route)
+_MESH_DEDUPE_S = 60
+# Item uids sent to the mesh, remembered so their deletes (t-x-d-d) follow them
+_MESH_SENT_UIDS = 2000
+_MESH_SHARE_PREFIXES = ("b-m-p-", "u-d-", "b-a-o-")
+_MESH_SHARE_TYPES = frozenset({"u-rb-a", "b-m-r", "b-r-f-h-c", "t-x-d-d"})
+_MESH_NEVER_PREFIXES = ("b-t-f", "t-x-c", "t-x-t", "b-i-v", "t-x-m-")
+_MESH_NEVER_TYPES = frozenset({"b-m-p-s-p-loc", "b-f-t-r"})
+
+
+def _mesh_shareable_type(cot_type, event_uid, sender_uid) -> bool:
+    """Whether a CoT of this type is a map item to share with the mesh. An a- event is one only
+    when it isn't the sender's own position (a hostile, a spot marker...)."""
+    if not cot_type or cot_type.startswith(_MESH_NEVER_PREFIXES) or cot_type in _MESH_NEVER_TYPES:
+        return False
+    if cot_type.startswith("a-"):
+        return bool(event_uid) and event_uid != sender_uid
+    return cot_type.startswith(_MESH_SHARE_PREFIXES) or cot_type in _MESH_SHARE_TYPES
+
+
+def _metres(a, b):
+    """Rough ground distance between two (lat, lon) pairs; plenty for "has it moved"."""
+    import math
+
+    lat = math.radians((a[0] + b[0]) / 2)
+    dy = (a[0] - b[0]) * 111_320
+    dx = (a[1] - b[1]) * 111_320 * math.cos(lat)
+    return math.hypot(dx, dy)
 
 
 def _tak_group(team_name, role):
@@ -350,6 +424,10 @@ class CoTController:
         self.socketio = socket_io
         self.rabbit_connection = None
         self.rabbit_channel = None
+        # Meshtastic PLI pacing, per EUD uid: where its last mesh position put it, and the newest
+        # point waiting for the minimum gap to pass (see _publish_position)
+        self._pli_sent_at = {}
+        self._pli_pending = {}
         self.exchanges = ["cot_parser", "groups", "dms", "missions", "amq.topic"]
         # Detail parsers that each store one kind of map item against the event's point, in order
         self._point_item_parsers = (self.parse_alert, self.parse_casevac, self.parse_marker, self.parse_rbline)
@@ -513,6 +591,13 @@ class CoTController:
                 )
                 if "federated_from" in body:
                     self.update_federated_eud(event, uid, body["federated_from"])
+                if self.config.get("RAVEN_ENABLE_MESHTASTIC"):
+                    try:
+                        self._share_with_mesh(body, event, uid, federated)
+                    except Exception as e:
+                        self._safe_rollback()
+                        self.logger.error(f"Failed to share a map item with Meshtastic: {e}")
+                        self.logger.debug(traceback.format_exc())
         except Exception as e:
             self.logger.error(f"Failed to parse CoT: {e}")
             self.logger.debug(traceback.format_exc())
@@ -1404,6 +1489,8 @@ class CoTController:
         packet.to = to_id
         packet.want_ack = False
         packet.hop_limit = 3
+        # Firmware 2.8 drops packets without hop_start ("pre-hop drop: hop_start invalid/missing")
+        packet.hop_start = 3
         packet.decoded.CopyFrom(payload)
 
         envelope = mqtt_pb2.ServiceEnvelope()
@@ -1430,21 +1517,68 @@ class CoTController:
             self._publish("amq.topic", f"{topic}.2.e.{channel_name}.outgoing", envelope.SerializeToString())
 
     def _publish_position(self, event, uid, point_pk):
-        if not uid:
-            return
-        session = self.db.session
-        eud = session.execute(select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
-        if eud is None or eud.platform == "Meshtastic":
-            return
+        """An LTE user's own PLI onto the mesh, paced for LoRa airtime.
 
-        now = _now()
-        interval = int(self.config.get("RAVEN_MESHTASTIC_PUBLISH_INTERVAL", 30))
-        if eud.last_meshtastic_publish and (now - eud.last_meshtastic_publish).total_seconds() < interval:
+        Only the sender's own position (event uid == sender uid, an a- type): a marker or chat
+        the user sends also has a point, and must never move the user. A move of more than
+        _PLI_MOVED_M goes out once RAVEN_MESHTASTIC_PUBLISH_MIN_GAP has passed since the last one;
+        standing still, once every RAVEN_MESHTASTIC_PUBLISH_INTERVAL. A move that comes too soon
+        is held and sent when the gap ends, so the newest position always reaches the mesh even
+        when the user stops sending PLI."""
+        if not uid or event.attrs.get("uid") != uid or not event.attrs.get("type", "").startswith("a-"):
             return
+        eud = self.db.session.execute(select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
+        if eud is None or _came_from_mesh(eud):
+            return
+        point = self.db.session.get(Point, point_pk)
+        if point is None:
+            return
+        self._pace_position(eud, point)
+
+    def _pace_position(self, eud, point):
+        now = _now()
+        min_gap = float(self.config.get("RAVEN_MESHTASTIC_PUBLISH_MIN_GAP", 10))
+        interval = float(self.config.get("RAVEN_MESHTASTIC_PUBLISH_INTERVAL", 30))
+        last_at = eud.last_meshtastic_publish
+        since = (now - last_at).total_seconds() if last_at else None
+        last_pos = self._pli_sent_at.get(eud.uid)
+        moved = last_pos is None or _metres(last_pos, (point.latitude, point.longitude)) > _PLI_MOVED_M
+        if since is None or since >= interval or (moved and since >= min_gap):
+            self._pli_pending.pop(eud.uid, None)
+            self._send_position(eud, point, now)
+        elif moved:
+            self._hold_position(eud.uid, point.id, min_gap - since)
+
+    def _hold_position(self, uid, point_pk, wait):
+        connection = self.rabbit_connection
+        if connection is None:
+            return
+        already_waiting = uid in self._pli_pending
+        self._pli_pending[uid] = point_pk
+        if not already_waiting:
+            connection.call_later(max(0.5, wait), lambda: self._flush_position(uid))
+
+    def _flush_position(self, uid):
+        point_pk = self._pli_pending.pop(uid, None)
+        if point_pk is None:
+            return
+        try:
+            with self.context:
+                eud = self.db.session.execute(select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
+                point = self.db.session.get(Point, point_pk)
+                if eud is not None and point is not None and not _came_from_mesh(eud):
+                    self._pace_position(eud, point)
+        except Exception as e:
+            self.logger.error(f"Failed to publish a held position to Meshtastic: {e}")
+            self.logger.debug(traceback.format_exc())
+
+    def _send_position(self, eud, point, now):
+        session = self.db.session
+        uid = eud.uid
         eud.last_meshtastic_publish = now
         session.commit()
+        self._pli_sent_at[uid] = (point.latitude, point.longitude)
 
-        point = session.get(Point, point_pk)
         timestamp = point.timestamp.replace(tzinfo=timezone.utc) if point.timestamp.tzinfo is None else point.timestamp
         course = int(float(point.course)) if point.course else 0
         speed = int(float(point.speed)) if point.speed else 0
@@ -1465,9 +1599,9 @@ class CoTController:
         self.publish_to_meshtastic(self.get_protobuf(data, uid=uid))
 
         tak_packet = atak_pb2.TAKPacket()
-        tak_packet.is_compressed = True
-        tak_packet.contact.device_callsign = _compress(eud.uid)
-        tak_packet.contact.callsign = _compress(eud.callsign)
+        tak_packet.is_compressed = False
+        tak_packet.contact.device_callsign = _plain(eud.uid)
+        tak_packet.contact.callsign = _plain(eud.callsign)
         tak_packet.group.CopyFrom(_tak_group(eud.team.name if eud.team else None, eud.team_role))
         if point.battery is not None:
             tak_packet.status.battery = int(float(point.battery))
@@ -1476,22 +1610,137 @@ class CoTController:
         tak_packet.pli.altitude = altitude
         tak_packet.pli.speed = speed
         tak_packet.pli.course = course
-        data = mesh_pb2.Data(portnum=portnums_pb2.ATAK_PLUGIN, payload=tak_packet.SerializeToString())
         from_id = int(eud.meshtastic_id) if eud.meshtastic_id else None
-        self.publish_to_meshtastic(self.get_protobuf(data, uid=uid, from_id=from_id))
+        self._publish_tak_packet(tak_packet, uid, from_id, BROADCAST_NUM)
+
+    def _publish_tak_packet(self, tak_packet, uid, from_id, to_id, atak_port=True):
+        """One TAKPacket to the mesh, as Raven chunks (portnum 256) carrying it uncompressed.
+
+        Radios hand a portnum 72 TAKPacket to their phone exactly as it arrived, still
+        unishox2-compressed (seen on 2.8 firmware), and ATAK plugins that cannot decompress
+        drop it. Raven chunks pass through untouched and the Raven Mesh plugin reads them.
+        RAVEN_MESHTASTIC_SEND_ATAK_PORT also sends the classic compressed portnum 72 packet,
+        for the stock Meshtastic ATAK plugin, at the cost of twice the airtime; atak_port=False
+        (map items, whose detail only the Raven Mesh plugin reads) never does."""
+        if atak_port and self.config.get("RAVEN_MESHTASTIC_SEND_ATAK_PORT", False):
+            over_the_air = _compressed_copy(tak_packet).SerializeToString()
+            if len(over_the_air) <= _MAX_SINGLE_TAK:
+                data = mesh_pb2.Data(portnum=portnums_pb2.ATAK_PLUGIN, payload=over_the_air)
+                self.publish_to_meshtastic(self.get_protobuf(data, uid=uid, from_id=from_id, to_id=to_id))
+        payload = tak_packet.SerializeToString()
+        msg_id = random.getrandbits(32) or 1
+        for frame in mesh_chunks.data_frames(msg_id, payload):
+            data = mesh_pb2.Data(portnum=portnums_pb2.PRIVATE_APP, payload=frame)
+            self.publish_to_meshtastic(self.get_protobuf(data, uid=uid, from_id=from_id, to_id=to_id))
+
+    def _share_with_mesh(self, body, event, uid, federated):
+        """A map item an LTE user sent (marker, shape, route, R&B line, CASEVAC, alert, or the
+        delete of one this process shared) onto the mesh: a TAKPacket from the sender whose
+        detail is the event, without <marti> and <__serverdestination>, zlib-deflated, sent as
+        Raven chunks to everyone.
+
+        Never what came in from the mesh (MeshtasticController marks it from_mesh, and a sender
+        the mesh carries is skipped too), from a federation partner, or without a sender EUD
+        (the web UI). One addressed with <marti><dest> goes only when a recipient is on the mesh.
+        The same item, unchanged, goes once per _MESH_DEDUPE_S."""
+        if not self.config.get("RAVEN_MESHTASTIC_SHARE_MARKERS", True):
+            return
+        if federated or body.get("from_mesh") or not uid:
+            return
+        event_uid = event.attrs.get("uid")
+        cot_type = event.attrs.get("type", "")
+        if not _mesh_shareable_type(cot_type, event_uid, uid):
+            return
+        if event.find("takv") or event.find("__video") or not event.find("point"):
+            return
+        sent_uids = self.__dict__.setdefault("_mesh_sent_uids", OrderedDict())
+        deleted_uid = None
+        if cot_type == "t-x-d-d":
+            link = event.find("link")
+            deleted_uid = link.attrs.get("uid") if link else None
+            if not deleted_uid or deleted_uid not in sent_uids:
+                return
+
+        session = self.db.session
+        eud = session.execute(select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
+        if eud is None or _came_from_mesh(eud):
+            return
+
+        # A fresh copy: the parsed event is still used after this
+        item = BeautifulSoup(body["cot"], "xml").find("event")
+        marti = item.find("marti")
+        dests = marti.find_all("dest") if marti else []
+        if dests and not any(self._mesh_carries(dest) for dest in dests):
+            return
+        for tag in item.find_all(["marti", "__serverdestination"]):
+            tag.decompose()
+        xml = str(item).encode("utf-8")
+        if len(xml) > MESH_DETAIL_INFLATED_MAX:
+            self.logger.info(f"Not sharing {cot_type} {event_uid} with the mesh: {len(xml)} bytes of CoT")
+            return
+
+        now = time.monotonic()
+        # Flow tags are stamped per hop/route: not news
+        for tag in item.find_all("_flow-tags_"):
+            tag.decompose()
+        digest = hashlib.sha256(str(item).encode("utf-8")).digest()
+        recent = self.__dict__.setdefault("_mesh_recent", {})
+        for key in [key for key, (_, at) in recent.items() if now - at >= _MESH_DEDUPE_S]:
+            del recent[key]
+        if recent.get(event_uid, (None, 0))[0] == digest:
+            return
+
+        detail = zlib.compress(xml)
+        if len(detail) > MESH_DETAIL_MAX:
+            self.logger.info(
+                f"Not sharing {cot_type} {event_uid} with the mesh: {len(detail)} bytes deflated, over {MESH_DETAIL_MAX}"
+            )
+            return
+        recent[event_uid] = (digest, now)
+        if deleted_uid is not None:
+            sent_uids.pop(deleted_uid, None)
+        else:
+            sent_uids[event_uid] = True
+            sent_uids.move_to_end(event_uid)
+            while len(sent_uids) > _MESH_SENT_UIDS:
+                sent_uids.popitem(last=False)
+
+        tak_packet = atak_pb2.TAKPacket()
+        tak_packet.is_compressed = False
+        tak_packet.contact.device_callsign = _plain(uid)
+        tak_packet.contact.callsign = _plain(eud.callsign)
+        tak_packet.group.CopyFrom(_tak_group(eud.team.name if eud.team else None, eud.team_role))
+        tak_packet.detail = detail
+        from_id = int(eud.meshtastic_id) if eud.meshtastic_id else None
+        self._publish_tak_packet(tak_packet, uid, from_id, BROADCAST_NUM, atak_port=False)
+
+    def _mesh_carries(self, dest) -> bool:
+        """Whether a <marti><dest uid|callsign> names a device on the mesh (a Meshtastic node or
+        a phone heard through its radio). A mission-only dest names nobody."""
+        clauses = []
+        if dest.attrs.get("uid"):
+            clauses.append(EUD.uid == dest.attrs["uid"])
+        if dest.attrs.get("callsign"):
+            clauses.append(EUD.callsign == dest.attrs["callsign"])
+        if not clauses:
+            return False
+        rows = self.db.session.execute(select(EUD).where(or_(*clauses))).scalars().all()
+        return any(_came_from_mesh(row) for row in rows)
 
     def _publish_geochat(self, event, chat, chatgrp, text):
         sender_uid = chatgrp["uid0"]
         eud = self.db.session.execute(select(EUD).where(EUD.uid == sender_uid)).scalar_one_or_none()
+        if eud is not None and _came_from_mesh(eud):
+            return  # the mesh already carried it; MeshtasticController re-broadcasts across channels
 
         tak_packet = atak_pb2.TAKPacket()
-        tak_packet.is_compressed = True
-        tak_packet.contact.device_callsign = _compress(sender_uid)
-        tak_packet.contact.callsign = _compress(eud.callsign if eud else "")
+        tak_packet.is_compressed = False
+        tak_packet.contact.device_callsign = _plain(sender_uid)
+        tak_packet.contact.callsign = _plain(eud.callsign if eud else "")
         tak_packet.group.CopyFrom(
             _tak_group(eud.team.name if eud is not None and eud.team else None, eud.team_role if eud else None)
         )
-        tak_packet.chat.message = _compress(text)
+        tak_packet.chat.message = _plain(text)
 
         plain_text = False
         dest = event.find("dest")
@@ -1501,20 +1750,25 @@ class CoTController:
                 to_id = int(to.lstrip("!"), 16)
                 plain_text = True
             except ValueError:
+                # An ATAK device: only its Raven Mesh plugin should show it, never as plain
+                # text to every radio on the channel
                 to_id = BROADCAST_NUM
         else:
             to = chat["chatroom"]
             to_id = BROADCAST_NUM
             plain_text = to == "All Chat Rooms"
-        tak_packet.chat.to = to
-
-        if plain_text:
-            data = mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP, payload=text.encode("utf-8"))
-        else:
-            data = mesh_pb2.Data(portnum=portnums_pb2.ATAK_PLUGIN, payload=tak_packet.SerializeToString())
+        tak_packet.chat.to = _plain(to)
 
         from_id = int(eud.meshtastic_id) if eud is not None and eud.meshtastic_id else None
-        self.publish_to_meshtastic(self.get_protobuf(data, uid=sender_uid, from_id=from_id, to_id=to_id))
+        if to_id == BROADCAST_NUM:
+            # ATAK on the mesh (Raven Mesh plugin) shows this one, with the sender's callsign
+            self._publish_tak_packet(tak_packet, sender_uid, from_id, to_id)
+        if plain_text:
+            # The Meshtastic app shows only plain text, under the radio's node id: say who wrote it
+            callsign = eud.callsign if eud is not None and eud.callsign else None
+            line = "{}: {}".format(callsign, text) if callsign and to_id == BROADCAST_NUM else text
+            data = mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP, payload=line.encode("utf-8")[:200])
+            self.publish_to_meshtastic(self.get_protobuf(data, uid=sender_uid, from_id=from_id, to_id=to_id))
 
 
 def main():

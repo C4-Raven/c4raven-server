@@ -262,7 +262,16 @@ class DefaultConfig:
     # bridge. Off by default.
     RAVEN_ENABLE_MESHTASTIC = _env_bool("RAVEN_ENABLE_MESHTASTIC", "False")
     RAVEN_MESHTASTIC_TOPIC = "raven"
+    # An LTE user's PLI onto the mesh: once every PUBLISH_INTERVAL s while standing still, and
+    # after a move as soon as PUBLISH_MIN_GAP s have passed since the last one (LoRa airtime)
     RAVEN_MESHTASTIC_PUBLISH_INTERVAL = 30
+    RAVEN_MESHTASTIC_PUBLISH_MIN_GAP = 10
+    # Also send LTE users' positions/chat as compressed ATAK_PLUGIN packets (stock Meshtastic ATAK plugin)
+    RAVEN_MESHTASTIC_SEND_ATAK_PORT = False
+    # Share map items (markers, shapes, routes, R&B lines, CASEVAC, alerts and their deletes)
+    # between LTE users and Raven Mesh phones, as zlib-deflated CoT in Raven chunks. Uses
+    # airtime: an item goes out once per change, up to 2 KiB deflated
+    RAVEN_MESHTASTIC_SHARE_MARKERS = _env_bool("RAVEN_MESHTASTIC_SHARE_MARKERS", "True")
     RAVEN_MESHTASTIC_DOWNLINK_CHANNELS = []
     RAVEN_MESHTASTIC_NODEINFO_INTERVAL = 3
     RAVEN_MESHTASTIC_GROUP = "Meshtastic"

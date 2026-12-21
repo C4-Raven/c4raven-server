@@ -350,3 +350,33 @@ def test_emit_kwargs_and_payload_check():
     assert fv.is_federated_payload({"federated_from": P_FULL})
     assert not fv.is_federated_payload({"federated_from": None})
     assert not fv.is_federated_payload(None)
+
+
+@pytest.mark.parametrize(
+    "agent, full",
+    [("Java/17.0.8.1", True), ("TAKX/5.8", True), ("iTAK/2.12", True),
+     ("okhttp/4.12.0", False), ("", False)],
+)
+def test_vcm_full_rtsp_url_for_itak_and_takx(world, monkeypatch, agent, full):
+    """TAKX (Java/...) and iTAK ignore <protocol>; they get the whole rtsp:// URL in <address>."""
+    from xml.etree.ElementTree import fromstring as parse
+
+    _cert(monkeypatch, None)
+    body = world.test_client().get("/Marti/vcm", headers={"User-Agent": agent}).get_data(as_text=True)
+    addresses = [f.findtext("address") for f in parse(body).findall("feed")]
+    assert addresses
+    assert all(a.startswith("rtsp://") for a in addresses) is full
+    if full:
+        assert all("/cam-local" in a or "cam-" in a for a in addresses)
+
+
+def test_api_video_gives_takx_rtsp(world, monkeypatch):
+    """TAKX's player stalls on HLS, so its FeedV2 url is the plain rtsp:// stream."""
+    _cert(monkeypatch, "routed")
+    client = world.test_client()
+    takx = client.get("/Marti/api/video", headers={"User-Agent": "Java/17.0.8.1"}).get_json()
+    atak = client.get("/Marti/api/video", headers={"User-Agent": "okhttp/4.12.0"}).get_json()
+    takx_urls = [f["url"] for c in takx["videoConnections"] for f in c["feeds"]]
+    atak_urls = [f["url"] for c in atak["videoConnections"] for f in c["feeds"]]
+    assert takx_urls and all(u.startswith("rtsp://") and ":8554/" in u for u in takx_urls)
+    assert atak_urls and all(u.startswith("https://") and "jwt=" in u for u in atak_urls)

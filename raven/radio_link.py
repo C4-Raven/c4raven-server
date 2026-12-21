@@ -18,10 +18,17 @@ ICMP-ping a lost radio.
 """
 
 import ipaddress
+from datetime import datetime, timezone
 
 TRANSPORT_TLS = "tls"
 TRANSPORT_TCP = "tcp"
 TRANSPORT_UDP = "udp"
+# A TAK device (an ATAK phone) that isn't connected itself but is heard over Meshtastic: its
+# paired radio carries its PLI and chat across the mesh to a gateway radio (relayed_by), see
+# MeshtasticController.note_phone_on_mesh
+TRANSPORT_MESH = "mesh"
+# How long such a device counts as online after it was last heard: a few missed mesh PLIs
+MESH_ONLINE_S = 900
 
 # <takv platform> values of devices that are radios bridged onto the server by a gateway
 _RADIO_PLATFORMS = {"Meshtastic": "meshtastic", "DMRCOT": "dmr"}
@@ -119,6 +126,18 @@ def is_relayed_device_report(event, connection_uid) -> bool:
     return not any(link.attrs.get("relation") == "p-p" for link in event.find_all("link"))
 
 
+def on_mesh(eud, now=None) -> bool:
+    """The mesh carries this device right now: it has no connection of its own and its radio was
+    heard in the last MESH_ONLINE_S. The API's "on_mesh"; the web UI shows such a device as
+    connected, with a "Radio" badge."""
+    heard = getattr(eud, "mesh_rx_at", None)
+    if eud.federated_from or eud.connection_transport != TRANSPORT_MESH or heard is None:
+        return False
+    heard = heard if heard.tzinfo else heard.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return (now - heard).total_seconds() <= MESH_ONLINE_S
+
+
 def via_radio(eud, config, hide_network=False):
     """{"reason": ..., "detail": ...} when the device (probably) reaches the server over a radio,
     else None. Reasons, most specific first: "meshtastic" / "dmr" (bridged radio), "relay"
@@ -126,6 +145,8 @@ def via_radio(eud, config, hide_network=False):
     "port" (detail: the port, plus "transport": "tcp" or "udp")."""
     if eud.federated_from:
         return None
+    if eud.connection_transport == TRANSPORT_MESH:
+        return {"reason": "meshtastic", "detail": eud.relayed_by}
     platform_reason = _RADIO_PLATFORMS.get(eud.platform or "")
     if platform_reason:
         return {"reason": platform_reason, "detail": None}

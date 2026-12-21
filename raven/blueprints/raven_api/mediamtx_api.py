@@ -924,7 +924,9 @@ def external_auth():
     if _tokens_match(query_value("token"), _server_token()):
         return "", 200
 
-    # 2. Local publishers: MediaMTX's runOnDemand ffmpeg, nginx's RTSPS/RTMPS proxies
+    # 2. Local publishers: MediaMTX's runOnDemand ffmpeg. nginx's RTSPS/RTMPS
+    #    proxies (8322/1936) connect from 127.0.0.2 (proxy_bind), so streams
+    #    pushed through them still sign in like any other publisher.
     if action == "publish" and ip in (app.config.get("RAVEN_IP_WHITELIST") or []):
         return "", 200
 

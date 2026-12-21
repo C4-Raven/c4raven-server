@@ -99,6 +99,8 @@ def _calls(c, url="https://meshtastic.org/e/#x"):
         ("create", c.post("/api/meshtastic/channel", CHANNEL)),
         ("delete", c.delete(f"/api/meshtastic/channel?url={url}")),
         ("psk", c.get("/api/meshtastic/generate_psk")),
+        ("gateway", c.get("/api/meshtastic/gateway")),
+        ("relay", c.post("/api/meshtastic/relay", {})),
     ]
 
 
@@ -223,6 +225,17 @@ def test_on_viewer_without_area_gets_403(app, users, mesh_setting):
     assert _channel_count(app) == 1
 
 
+def test_gateway_settings_for_admin_and_viewer(app, users, mesh_setting):
+    mesh_setting["RAVEN_ENABLE_MESHTASTIC"] = True
+    for username, password in (("root", "RootPass1!"), ("viewer", "ViewPass1!")):
+        r = _login(app, username, password).get("/api/meshtastic/gateway")
+        assert r.status_code == 200, (username, r.get_data(as_text=True))
+        assert r.json["port"] == 8883
+        assert r.json["tls"] is True
+        assert r.json["json_enabled"] is False
+        assert r.json["root_topic"] == app.config["RAVEN_MESHTASTIC_TOPIC"]
+
+
 def test_admin_changes_are_audited(app, users, mesh_setting):
     # The test app is built in CLI mode, without the audit hooks create_app() adds for the server
     from raven.audit import init_audit
@@ -244,3 +257,63 @@ def test_admin_changes_are_audited(app, users, mesh_setting):
         ]
     assert any(s.startswith("Created Meshtastic channel") for s in summaries), summaries
     assert any(s.startswith("Deleted Meshtastic channel") for s in summaries), summaries
+
+
+def test_phones_lists_atak_devices_heard_over_the_mesh(app, users, mesh_setting):
+    import datetime
+
+    from raven.models.EUD import EUD
+
+    mesh_setting["RAVEN_ENABLE_MESHTASTIC"] = True
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    with app.app_context():
+        db.session.add_all(
+            [
+                EUD(uid="a1b2c3d4", callsign="GW", platform="Meshtastic", meshtastic_id=0xA1B2C3D4),
+                EUD(
+                    uid="ANDROID-mesh",
+                    callsign="ALPHA",
+                    platform="ATAK-CIV",
+                    meshtastic_id=0x77,
+                    mesh_radio_id=0x0BADF00D,
+                    connection_transport="mesh",
+                    relayed_by="a1b2c3d4",
+                    mesh_rx_at=now,
+                    last_status="Disconnected",
+                ),
+                EUD(
+                    uid="ANDROID-lte",
+                    callsign="BRAVO",
+                    platform="ATAK-CIV",
+                    meshtastic_id=0x1,
+                    mesh_radio_id=0x2,
+                    connection_transport="tls",
+                    mesh_rx_at=now - datetime.timedelta(minutes=1),
+                    last_status="Connected",
+                ),
+                # Every TAK connection gets a random meshtastic_id: not a sign of a radio
+                EUD(
+                    uid="ANDROID-noradio",
+                    callsign="CHARLIE",
+                    platform="ATAK-CIV",
+                    meshtastic_id=0x5EED,
+                    last_rx_at=now,
+                    last_status="Connected",
+                ),
+            ]
+        )
+        db.session.commit()
+    r = _login(app, "viewer", "ViewPass1!").get("/api/meshtastic/phones")
+    assert r.status_code == 200, r.get_data(as_text=True)
+    phones = r.json["phones"]
+    assert [p["uid"] for p in phones] == ["ANDROID-mesh", "ANDROID-lte"]
+    mesh, lte = phones
+    assert mesh["on_mesh"] is True and mesh["connected"] is False
+    assert (mesh["gateway"], mesh["gateway_name"], mesh["radio"]) == ("a1b2c3d4", "GW", "!0badf00d")
+    assert lte["on_mesh"] is False and lte["connected"] is True and lte["gateway"] is None
+
+
+def test_phones_needs_meshtastic_on_and_the_area(app, users, mesh_setting):
+    assert _login(app, "root", "RootPass1!").get("/api/meshtastic/phones").status_code == 404
+    mesh_setting["RAVEN_ENABLE_MESHTASTIC"] = True
+    assert _login(app, "plain", "PlainPass1!").get("/api/meshtastic/phones").status_code == 403

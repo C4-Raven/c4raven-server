@@ -66,7 +66,7 @@ def admin(tmp_path):
         # What the bridge creates for a federated device: inactive, no role.
         fed = ds.create_user(username="fed-BLUE FIRE", password=hash_password("x"), active=False)
         db.session.commit()
-        db.session.add(EUD(uid="local-1", callsign="ALICE", user_id=alice.id))
+        db.session.add(EUD(uid="local-1", callsign="ALICE", user_id=alice.id, last_status="Connected"))
         db.session.add(EUD(uid="S-1-5-21-0000-1001", callsign="BLUE FIRE", federated_from=PEER, user_id=fed.id))
         db.session.commit()
         uniquifier = ds.find_user(username="admin").fs_uniquifier
@@ -111,3 +111,67 @@ def test_groups_member_picker_keeps_them(admin):
     # /api/users/all feeds the Groups page's "add member" list, which is the
     # one place an administrator has to be able to reach a federated account.
     assert usernames(admin.get("/api/users/all")) == ["admin", "alice", "fed-BLUE FIRE"]
+
+
+def by_name(r):
+    return {u["username"]: u for u in r.json["results"]}
+
+
+def test_users_carry_online_and_federated_from(admin):
+    """The Users page's green dot and "Federated from" badge."""
+    users = by_name(admin.get("/api/users", query_string={"include_federated": "true"}))
+    assert users["alice"]["online"] is True
+    assert users["alice"]["federated_from"] is None
+    assert users["admin"]["online"] is False  # no devices
+    fed = users["fed-BLUE FIRE"]
+    assert fed["online"] is False
+    assert fed["federated_from"] == PEER
+    assert "federated_from_name" in fed
+
+
+def test_federated_online_follows_last_heard():
+    """A federated device is online while its partner relays it (heard in the last 10 min)."""
+    from datetime import datetime, timedelta, timezone
+
+    from raven.models.EUD import EUD
+    from raven.models.user import _eud_online
+
+    now = datetime.now(timezone.utc)
+    recent = EUD(uid="f1", federated_from=PEER, last_event_time=now - timedelta(minutes=2))
+    old = EUD(uid="f2", federated_from=PEER, last_event_time=now - timedelta(minutes=30))
+    naive = EUD(uid="f3", federated_from=PEER, last_rx_at=(now - timedelta(seconds=30)).replace(tzinfo=None))
+    gone = EUD(uid="f4", federated_from=PEER, last_status="Disconnected", last_event_time=now)
+    never = EUD(uid="f5", federated_from=PEER)
+    assert _eud_online(recent) is True
+    assert _eud_online(old) is False
+    assert _eud_online(naive) is True
+    assert _eud_online(gone) is False
+    assert _eud_online(never) is False
+    # Local devices still go by the live connection only.
+    assert _eud_online(EUD(uid="l1", last_status="Connected")) is True
+    assert _eud_online(EUD(uid="l2", last_status="Disconnected", last_event_time=now)) is False
+
+
+def test_phone_carried_by_the_mesh_is_online_while_heard():
+    """A phone with no LTE whose Meshtastic radio carries it (transport "mesh") is online for 15
+    minutes after it was last heard, and the account says it's online over the mesh only."""
+    from datetime import datetime, timedelta, timezone
+
+    from raven.models.EUD import EUD
+    from raven.models.user import User, _eud_online
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    heard = EUD(uid="m1", last_status="Disconnected", connection_transport="mesh")
+    heard.mesh_rx_at = now  # the column comes with feat/mesh-serial
+    stale = EUD(uid="m2", connection_transport="mesh", last_rx_at=now)
+    stale.mesh_rx_at = now - timedelta(minutes=20)
+    tls_gone = EUD(uid="m3", last_status="Disconnected", connection_transport="tls", last_rx_at=now)
+    assert _eud_online(heard) is True
+    assert _eud_online(stale) is False
+    assert _eud_online(tls_gone) is False
+
+    assert User(euds=[heard])._presence()["online_via_mesh"] is True
+    live = EUD(uid="m4", last_status="Connected", connection_transport="tls")
+    both = User(euds=[heard, live])._presence()
+    assert both["online"] is True and both["online_via_mesh"] is False
+    assert User(euds=[stale])._presence()["online_via_mesh"] is False

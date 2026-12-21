@@ -40,6 +40,10 @@ message TAKPacket {
      * ATAK GeoChat message
      */
     GeoChat chat = 6;
+    /*
+     * Generic CoT detail XML, possibly EXI compressed
+     */
+    bytes detail = 7;
   }
 }
 
@@ -53,9 +57,14 @@ message GeoChat {
   bytes message = 1;
 
   /*
-   * Uid recipient of the message
+   * Uid recipient of the message. Bytes, not string: the radio firmware unishox2-compresses it
+   * for LoRa (like message), and the compressed form isn't valid UTF-8.
    */
-  optional string to = 2;
+  optional bytes to = 2;
+  /*
+   * Callsign of the recipient, compressed like to
+   */
+  optional bytes to_callsign = 3;
 }
 
 /*

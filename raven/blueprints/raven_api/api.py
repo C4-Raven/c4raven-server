@@ -277,6 +277,17 @@ def status():
     )
 
 
+@api_blueprint.route("/api/status/history", methods=["GET"])
+@auth_required()
+def status_history():
+    """The last hour of CPU / memory / disk / network samples, taken in the background, so the
+    Dashboard charts have no hole for the time the page wasn't open. Times are Unix seconds on
+    the server's clock; server_now lets the browser correct for clock skew."""
+    from raven import resource_history
+
+    return jsonify(resource_history.history.snapshot())
+
+
 # -------------------------------------------------------------------------------- certificates
 
 

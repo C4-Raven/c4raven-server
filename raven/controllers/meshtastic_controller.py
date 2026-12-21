@@ -11,16 +11,21 @@ import base64
 import datetime
 import json
 import secrets
+import math
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 
 import pika
 import unishox2
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from bs4 import BeautifulSoup, Tag
 from meshtastic import BROADCAST_NUM, protocols
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
+import sqlalchemy
 from sqlalchemy.exc import IntegrityError
 
+from raven import mesh_chunks
 from raven.controllers.rabbitmq_client import RabbitMQClient
 from raven.proto import atak_pb2
 
@@ -30,6 +35,11 @@ DEFAULT_PSK = "1PG7OiApB1nwvP+rz05pAQ=="
 COT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 PortNum = portnums_pb2.PortNum
+
+# A map item from a Raven Mesh phone: a TAKPacket detail holding one zlib-deflated CoT <event>
+# (the same limits as the CoT parser's downlink, raven.cot_parser.cot_parser._share_with_mesh)
+MESH_DETAIL_MAX = 2048
+MESH_DETAIL_INFLATED_MAX = 16384
 
 
 def _hex_id(number: int) -> str:
@@ -50,6 +60,89 @@ def _unishox(data) -> str:
     if not data:
         return ""
     return unishox2.decompress(bytes(data), max(len(data) * 8, 256))
+
+
+def _tak_text(packet, value) -> str:
+    """A TAKPacket text field. Radios unishox2-compress them for LoRa and set is_compressed, and a
+    gateway uplinks the packet as it was sent; an uncompressed packet carries plain UTF-8."""
+    if packet.is_compressed:
+        return _unishox(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+# TAKPacket enum names as ATAK writes them in <__group>: "Dark_Blue" -> "Dark Blue",
+# "TeamMember" -> "Team Member" (the reverse of cot_parser._tak_group)
+_ROLE_NAMES = {"TeamMember": "Team Member", "TeamLead": "Team Lead", "ForwardObserver": "Forward Observer"}
+
+
+def _team_name(value) -> str:
+    return atak_pb2.Team.Name(value).replace("_", " ")
+
+
+def _role_name(value) -> str:
+    name = atak_pb2.MemberRole.Name(value)
+    return _ROLE_NAMES.get(name, name)
+
+
+def _gateway_uid(gateway_id) -> str | None:
+    """The euds uid of the radio that uplinked an envelope ("!a1b2c3d4" -> "a1b2c3d4"), the way
+    Meshtastic nodes are stored, or None when the envelope doesn't say."""
+    try:
+        return _hex_id(int(str(gateway_id).lstrip("!"), 16))
+    except (TypeError, ValueError):
+        return None
+
+
+def _inflate_detail(data) -> str | None:
+    """The CoT text in a TAKPacket detail, or None: over MESH_DETAIL_MAX deflated, more than
+    MESH_DETAIL_INFLATED_MAX inflated (a zip bomb stops there), truncated, or not UTF-8."""
+    data = bytes(data or b"")
+    if not data or len(data) > MESH_DETAIL_MAX:
+        return None
+    inflater = zlib.decompressobj()
+    try:
+        text = inflater.decompress(data, MESH_DETAIL_INFLATED_MAX)
+    except zlib.error:
+        return None
+    if inflater.unconsumed_tail or not inflater.eof:
+        return None
+    try:
+        return text.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _detail_event(text) -> ET.Element | None:
+    """The one CoT <event> a mesh map item may carry, without <marti> or <__serverdestination>
+    (a phone must not address the server's routing), or None when it is anything else: no DTD
+    or entities, the root is a single event with a uid, a type and a point with a real position."""
+    lowered = text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        return None
+    soup = BeautifulSoup(text, "xml")
+    roots = [child for child in soup.contents if isinstance(child, Tag)]
+    if len(roots) != 1 or roots[0].name != "event" or len(soup.find_all("event")) != 1:
+        return None
+    event = roots[0]
+    if not event.attrs.get("uid") or not event.attrs.get("type"):
+        return None
+    point = event.find("point", recursive=False)
+    if point is None:
+        return None
+    try:
+        lat, lon = float(point.attrs["lat"]), float(point.attrs["lon"])
+    except (KeyError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    for tag in event.find_all(["marti", "__serverdestination"]):
+        tag.decompose()
+    try:
+        return ET.fromstring(str(event))
+    except ET.ParseError:
+        return None
 
 
 def _cot_time(moment: datetime.datetime) -> str:
@@ -91,8 +184,14 @@ def _new_record(node_id: str) -> dict:
 
 class MeshtasticController(RabbitMQClient):
     def __init__(self, context):
+        # The radio that uplinked the envelope being handled (see on_message)
+        self.gateway_uid = None
+        # Raven Mesh chunked TAKPackets being put back together (raven/mesh_chunks.py)
+        self.chunks = mesh_chunks.Reassembler()
         self.node_names = {}
         self.meshtastic_devices = {}
+        # Radio node id -> the "groups" keys of the enrolled ATAK phone paired with it
+        self.phone_routes = {}
         # The base constructor starts the connection, so state must exist before it is called
         self.context = context
         from raven.extensions import db, logger
@@ -161,6 +260,10 @@ class MeshtasticController(RabbitMQClient):
         if len(parts) < 4:
             return
         source_channel = parts[3]
+        self.current_channel = source_channel
+        # <root>.2.nodedb.<channel>.<!gateway>: a USB gateway's node list (raven/meshtastic_relay.py),
+        # turned into EUDs like any other traffic but never re-broadcast onto the mesh
+        from_nodedb = parts[2] == "nodedb"
 
         try:
             envelope = mqtt_pb2.ServiceEnvelope()
@@ -169,6 +272,7 @@ class MeshtasticController(RabbitMQClient):
             self.logger.error("Failed to parse Meshtastic envelope on {}: {}".format(routing_key, e))
             return
         packet = envelope.packet
+        self.gateway_uid = _gateway_uid(envelope.gateway_id)
 
         from_id = _hex_id(getattr(packet, "from"))
         to_id = "all" if packet.to == BROADCAST_NUM else _hex_id(packet.to)
@@ -186,6 +290,9 @@ class MeshtasticController(RabbitMQClient):
         payload = packet.decoded.payload
         known = protocols.get(portnum)
         if known is None:
+            if portnum == PortNum.PRIVATE_APP:
+                self._handle_chunk(packet, payload, from_id, to_id, source_channel)
+                return
             if portnum == PortNum.ATAK_PLUGIN:
                 try:
                     tak_packet = atak_pb2.TAKPacket()
@@ -209,7 +316,86 @@ class MeshtasticController(RabbitMQClient):
         except Exception as e:  # noqa: BLE001
             self.logger.error("Failed to handle Meshtastic {} packet from {}: {}".format(known.name, from_id, e))
 
-        self._rebroadcast(routing_key, source_channel, body)
+        if not from_nodedb:
+            self._rebroadcast(routing_key, source_channel, body)
+
+    # ------------------------------------------------------------------ Raven Mesh chunks
+
+    def _handle_chunk(self, packet, payload, from_id, to_id, source_channel):
+        """A DATA frame of a chunked TAKPacket (raven/mesh_chunks.py): once the set is complete,
+        handle it like an ATAK_PLUGIN packet and send the sender a receipt; a duplicate of a
+        delivered set only gets the receipt again (its earlier one was lost)."""
+        try:
+            frame = mesh_chunks.parse(payload)
+        except mesh_chunks.FrameError:
+            return  # someone else's PRIVATE_APP traffic
+        if frame["type"] != mesh_chunks.TYPE_DATA:
+            return  # receipts are for the phones
+        sender = getattr(packet, "from")
+        result = self.chunks.add(sender, frame, source_channel)
+        if result is not None:
+            content, first = result
+            if first:
+                try:
+                    tak_packet = atak_pb2.TAKPacket()
+                    tak_packet.ParseFromString(content)
+                    self._convert_and_publish(tak_packet, from_id, to_id, PortNum.ATAK_PLUGIN)
+                except Exception as e:  # noqa: BLE001
+                    self.logger.error("Failed to handle chunked ATAK packet from {}: {}".format(from_id, e))
+            self._send_receipt(sender, frame["msg_id"], (), source_channel)
+        for stalled_sender, msg_id, missing, channel in self.chunks.stalled():
+            self._send_receipt(stalled_sender, msg_id, missing, channel)
+
+    def _server_node(self) -> int:
+        """The node number the server's receipts come from: stable per server (its topic), never
+        a real radio's broadcast address."""
+        import zlib
+
+        topic = str(self._config.get("RAVEN_MESHTASTIC_TOPIC") or "raven")
+        return (zlib.crc32(b"raven-mesh:" + topic.encode()) & 0x7FFFFFFF) | 0x10000000
+
+    PING_EVERY_S = 300
+
+    def _ping_phone(self, from_id):
+        """Tells a phone heard over the mesh that this server hears it: a receipt for message 0
+        (which the Raven Mesh plugin never uses) through the gateway, at most every few minutes.
+        The plugin shows "Connected over the mesh" while such packets keep arriving."""
+        now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        pings = getattr(self, "phone_pings", None)
+        if pings is None:
+            pings = self.phone_pings = {}
+        key = str(from_id)
+        if now - pings.get(key, 0) < self.PING_EVERY_S:
+            return
+        pings[key] = now
+        try:
+            self._send_receipt(int(key, 16), 0, (), getattr(self, "current_channel", None))
+        except Exception as e:  # noqa: BLE001
+            self.logger.error("Failed to ping {} over the mesh: {}".format(key, e))
+
+    def _send_receipt(self, sender, msg_id, missing, channel):
+        """A RECEIPT frame to the sender's radio through the gateway (downlink channels only)."""
+        if not channel or channel not in (self._config.get("RAVEN_MESHTASTIC_DOWNLINK_CHANNELS") or {}):
+            return
+        packet = mesh_pb2.MeshPacket()
+        packet.id = secrets.randbits(32) or 1
+        setattr(packet, "from", self._server_node())
+        packet.to = sender & 0xFFFFFFFF
+        packet.hop_limit = 3
+        # Firmware 2.8 drops packets without hop_start ("pre-hop drop: hop_start invalid/missing")
+        packet.hop_start = 3
+        packet.want_ack = False
+        packet.decoded.portnum = PortNum.PRIVATE_APP
+        packet.decoded.payload = mesh_chunks.receipt(msg_id, missing)
+        envelope = mqtt_pb2.ServiceEnvelope()
+        envelope.packet.CopyFrom(packet)
+        envelope.channel_id = channel
+        envelope.gateway_id = "Raven"
+        topic = self._config.get("RAVEN_MESHTASTIC_TOPIC")
+        try:
+            self._publish("amq.topic", "{}.2.e.{}.outgoing".format(topic, channel), envelope.SerializeToString())
+        except Exception as e:  # noqa: BLE001
+            self.logger.error("Failed to send a Raven Mesh receipt to {}: {}".format(_hex_id(sender), e))
 
     def _rebroadcast(self, routing_key, source_channel, body):
         topic = self._config.get("RAVEN_MESHTASTIC_TOPIC")
@@ -312,6 +498,82 @@ class MeshtasticController(RabbitMQClient):
         )
         ET.SubElement(detail, "__group", {"name": str(record.get("team")), "role": str(record.get("role"))})
         return event
+
+    def _tak_device(self, uid):
+        """The callsign ("" when it has none) of the device whose uid a mesh chat is addressed
+        to, else None: the chat went to a room ("All Chat Rooms", a team...)."""
+        if not uid or uid == "All Chat Rooms":
+            return None
+        from raven.models.EUD import EUD
+
+        with self.context:
+            try:
+                eud = self.db.session.execute(self.db.select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
+            except Exception as e:  # noqa: BLE001
+                self.db.session.rollback()
+                self.logger.error("Failed to look up chat recipient {}: {}".format(uid, e))
+                return None
+            return None if eud is None else (eud.callsign or "")
+
+    @staticmethod
+    def _user_group_keys(session, user_id):
+        """The "groups" routing keys a device of this account publishes to when it is connected
+        directly (its enabled IN groups, else __ANON__): what the CoT parser's route_cot uses, so
+        a phone heard over the mesh reaches the same people as over LTE."""
+        from raven.models.Group import Group
+        from raven.models.GroupUser import GroupUser
+
+        if not user_id:
+            return ["__ANON__.OUT"]
+        names = session.execute(
+            sqlalchemy.select(Group.name)
+            .join(GroupUser, GroupUser.group_id == Group.id)
+            .where(GroupUser.user_id == user_id, GroupUser.direction == "IN", GroupUser.enabled.is_(True))
+        ).scalars().all()
+        return ["{}.OUT".format(n) for n in names] or ["__ANON__.OUT"]
+
+    def note_phone_on_mesh(self, uid, from_id) -> bool:
+        """A TAK device this server already knows (an ATAK phone with its own euds row) heard over
+        the mesh through its paired radio: keep the row as it is (its platform, callsign, account,
+        meshtastic_id and last_rx_at) and only record when it was heard that way (mesh_rx_at), its
+        radio (mesh_radio_id), and, unless it is connected to the server directly right now, that
+        the mesh now carries it (transport "mesh", relayed_by the gateway radio). That keeps the account online on the Users page
+        while the phone has no LTE (raven.models.user) and stops the CoT parser echoing its
+        positions back onto the mesh. EudHandler's connection_facts clears both when the phone
+        reconnects. False when uid isn't such a device (a new one, or a Meshtastic node)."""
+        from raven import radio_link
+        from raven.models.EUD import EUD
+
+        with self.context:
+            session = self.db.session
+            try:
+                eud = session.execute(self.db.select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
+                if eud is None or eud.platform == "Meshtastic" or eud.federated_from:
+                    self.phone_routes.pop(str(from_id), None)
+                    return False
+                self.phone_routes[str(from_id)] = self._user_group_keys(session, eud.user_id)
+                self._ping_phone(from_id)
+                now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+                eud.mesh_radio_id = int(str(from_id), 16)
+                eud.mesh_rx_at = now
+                direct = eud.last_status == "Connected" and eud.connection_transport != radio_link.TRANSPORT_MESH
+                announce = False
+                if not direct:
+                    announce = eud.connection_transport != radio_link.TRANSPORT_MESH
+                    eud.connection_transport = radio_link.TRANSPORT_MESH
+                    eud.relayed_by = self.gateway_uid
+                    eud.last_event_time = now
+                session.commit()
+            except Exception as e:  # noqa: BLE001
+                session.rollback()
+                self.logger.error("Failed to note {} heard over the mesh: {}".format(uid, e))
+                return True
+            if announce:
+                try:
+                    self.socketio.emit("eud", eud.to_json(), namespace=NAMESPACE)
+                except Exception as e:  # noqa: BLE001
+                    self.logger.error("Failed to emit EUD {}: {}".format(uid, e))
+            return True
 
     def insert_or_update_eud(self, uid, from_id, update_if_exists=True):
         from raven.models.EUD import EUD
@@ -483,19 +745,28 @@ class MeshtasticController(RabbitMQClient):
         record = self._record(from_id)
 
         if pb.HasField("contact"):
-            atak_uid = _unishox(pb.contact.device_callsign)
+            atak_uid = _tak_text(pb, pb.contact.device_callsign)
             record["uid"] = atak_uid
-            record["long_name"] = _unishox(pb.contact.callsign)
+            record["long_name"] = _tak_text(pb, pb.contact.callsign)
             record["short_name"] = atak_uid[-4:]
             record["battery"] = pb.status.battery
             if pb.group.team != 0:
-                record["team"] = atak_pb2.Team.Name(pb.group.team)
+                record["team"] = _team_name(pb.group.team)
             if pb.group.role != 0:
-                record["role"] = atak_pb2.MemberRole.Name(pb.group.role)
-            self.insert_or_update_eud(atak_uid, from_id, update_if_exists=True)
+                record["role"] = _role_name(pb.group.role)
+            if not self.note_phone_on_mesh(atak_uid, from_id):
+                self.insert_or_update_eud(atak_uid, from_id, update_if_exists=True)
 
         if pb.HasField("status"):
             record["battery"] = pb.status.battery
+
+        if pb.HasField("detail"):
+            # A map item from a Raven Mesh phone: published as it is, with the phone as sender
+            text = _inflate_detail(pb.detail)
+            event = _detail_event(text) if text is not None else None
+            if event is None:
+                self.logger.warning("Dropped a map item from {}: not one valid CoT event".format(from_id))
+            return event
 
         if pb.HasField("pli"):
             record["last_lat"] = pb.pli.latitude_i * 1e-7
@@ -506,12 +777,17 @@ class MeshtasticController(RabbitMQClient):
             return self.cot(pb, from_id, to_id, portnum)
 
         if pb.HasField("chat"):
-            to = _unishox(pb.chat.to)
-            message = _unishox(pb.chat.message)
+            to = _tak_text(pb, pb.chat.to)
+            message = _tak_text(pb, pb.chat.message)
             from_uid = record.get("uid") or from_id
             callsign = record.get("long_name") or from_id
             event = self.cot(pb, from_id, to_id, portnum, how="h-g-i-g-o", cot_type="b-t-f", uid=from_uid)
-            return self._geochat(event, from_uid, callsign, "All Chat Rooms", to, to, message)
+            recipient = self._tak_device(to)
+            if recipient is not None:
+                # A direct message: ATAK names the chat after the other side and keys it by its uid
+                return self._geochat(event, from_uid, callsign, recipient or to, to, to, message)
+            chatroom = to or "All Chat Rooms"
+            return self._geochat(event, from_uid, callsign, chatroom, chatroom, chatroom, message)
 
         return None
 
@@ -534,13 +810,26 @@ class MeshtasticController(RabbitMQClient):
         kwargs = {"properties": self._ttl_properties()} if ttl else {}
         self.rabbit_channel.basic_publish(exchange=exchange, routing_key=routing_key, body=body, **kwargs)
 
+    def _group_keys(self, from_id, portnum, group_key):
+        """The Meshtastic group, plus, for an enrolled ATAK phone heard through its radio, its
+        account's own groups (else only Meshtastic group members would ever see it)."""
+        keys = [group_key]
+        if portnum == PortNum.ATAK_PLUGIN:
+            for key in self.phone_routes.get(str(from_id), []):
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
     def _convert_and_publish(self, pb, from_id, to_id, portnum):
         event = self.protobuf_to_cot(pb, from_id, to_id, portnum, from_id)
         if event is None:
             return
 
         record = self._record(from_id)
-        body = json.dumps({"uid": record.get("uid") or from_id, "cot": ET.tostring(event, encoding="unicode")})
+        # from_mesh: the CoT parser never sends it back onto the mesh (its _share_with_mesh)
+        body = json.dumps(
+            {"uid": record.get("uid") or from_id, "cot": ET.tostring(event, encoding="unicode"), "from_mesh": True}
+        )
         group_key = "{}.OUT".format(self._config.get("RAVEN_MESHTASTIC_GROUP"))
 
         try:
@@ -554,12 +843,14 @@ class MeshtasticController(RabbitMQClient):
                         if device.get("uid") and _same_node(device.get("meshtastic_id"), to_id):
                             self._publish("dms", device["uid"], body)
             elif portnum == PortNum.ATAK_PLUGIN and pb.HasField("chat"):
-                to = _unishox(pb.chat.to)
-                if to in self.meshtastic_devices:
+                to = _tak_text(pb, pb.chat.to)
+                if self._tak_device(to) is not None:
                     self._publish("dms", to, body)
                 else:
-                    self._publish("groups", group_key, body)
+                    for key in self._group_keys(from_id, portnum, group_key):
+                        self._publish("groups", key, body)
             else:
-                self._publish("groups", group_key, body)
+                for key in self._group_keys(from_id, portnum, group_key):
+                    self._publish("groups", key, body)
         except Exception as e:  # noqa: BLE001
             self.logger.error("Failed to publish Meshtastic CoT from {}: {}".format(from_id, e))

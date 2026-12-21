@@ -804,6 +804,11 @@ def main(app):
 
     app.start_time = datetime.now(timezone.utc)
 
+    # The Dashboard's resource history, sampled whether or not anyone has the page open
+    from raven import resource_history
+
+    resource_history.start_sampler()
+
     create_default_groups(app)
 
     debug = bool(app.config.get("DEBUG"))

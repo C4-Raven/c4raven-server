@@ -49,6 +49,12 @@ class EUD(db.Model):
     federated_from: Mapped[str | None] = text()
     # Naive UTC time anything last arrived from the device (see raven/offline_chat.py)
     last_rx_at: Mapped[datetime | None] = mapped_column()
+    # An ATAK phone heard over Meshtastic through its own radio (the Raven Mesh plugin), written by
+    # MeshtasticController.note_phone_on_mesh only: naive UTC time it was last heard that way and
+    # its paired radio's node number. Separate from last_rx_at (offline chat reads that as "its
+    # own connection was live") and meshtastic_id (every TAK connection gets a random one).
+    mesh_rx_at: Mapped[datetime | None] = mapped_column()
+    mesh_radio_id: Mapped[int | None] = mapped_column(BigInteger)
     # How the device last reached the server (see raven/radio_link.py): "tls" | "tcp" | "udp" for
     # its own connection, the radio network (CIDR) it connected from, and the gateway (callsign,
     # else uid) whose connection relays it. NULL when unknown.
@@ -131,6 +137,12 @@ class EUD(db.Model):
         except Exception:
             return None
 
+    def on_mesh(self):
+        """See raven.radio_link.on_mesh."""
+        from raven import radio_link
+
+        return radio_link.on_mesh(self)
+
     def serialize(self):
         out = columns(self, _DESCRIPTION)
         out.update(
@@ -163,6 +175,7 @@ class EUD(db.Model):
             team_color=team.get_team_color() if team else None,
             team_role=self.team_role,
             federated_from=self.federated_from,
+            on_mesh=self.on_mesh(),
             data_packages=package.to_json(False) if package else None,
             config_hash=attribute_of(enrollment, "hash"),
         )
