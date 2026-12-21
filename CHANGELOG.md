@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.5.29 (21 December 2026)
+
+### Removed: Meshtastic
+
+- Raven no longer has Meshtastic support: the Meshtastic page, its API (`/api/meshtastic/*`
+  now returns 404), the MQTT bridge, the `RAVEN_*MESHTASTIC*` settings and the
+  `meshtastic` Python package are gone. The read-only admin area "Meshtastic" is gone too.
+- The database is not changed: the old Meshtastic tables and columns stay, unused, so an
+  update needs no migration and nothing is lost. Devices that other radio gateways report as
+  Meshtastic or DMR still show as bridged radios on the Network tab.
+
+### Added
+
+- **Users page:** a dot shows who is online now. Users from a Federation Hub partner count as
+  online while the partner relays them, and get a "Federated from" badge naming the partner.
+- **Dashboard:** the server samples CPU, memory, disk and network every 10 seconds and keeps
+  the last hour (`GET /api/status/history`), so the resource charts have no gap after you
+  leave the page.
+
+### Fixed
+
+- **TAKX video:** TAKX gets the full `rtsp://` address in the video list and feeds, which
+  fixes "Protocol not found".
+- **Security:** the video TLS proxies (8322, 1936) are no longer trusted as local publishers,
+  so nobody can publish a stream through them without signing in (nginx `proxy_bind
+  127.0.0.2`, installed by c4raven-server-setup 2.5.29).
+
 ## 2.5.28 (13 December 2026)
 
 ### Added: Network tab for admins
