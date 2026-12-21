@@ -9,12 +9,10 @@ What a device sends is published to RabbitMQ (firehose + cot_parser); what Rabbi
 device's uid / callsign queues is written back to it.
 """
 
-import base64
 import codecs
 import contextlib
 import json
 import os
-import random
 import re
 import socket
 import socketserver
@@ -38,7 +36,9 @@ from raven.fedhub_routing import is_route_token
 from raven.functions import iso8601_string_from_datetime
 from raven.extensions import logger as raven_logger
 
-# <takv platform> of devices relayed over RF: no RabbitMQ queues, no supersede, owner kept
+# <takv platform> of devices relayed over RF by a third-party radio gateway (Meshtastic nodes,
+# DMR radios): no RabbitMQ queues, no supersede, owner kept. Raven itself has no Meshtastic
+# support since 2.5.29; these are only names other gateways report.
 RELAY_PLATFORMS = ("Meshtastic", "DMRCOT")
 
 # Seconds between two looks at the same relayed device from one gateway connection
@@ -915,9 +915,6 @@ class EudHandler(socketserver.BaseRequestHandler):
                 values["device"] = device
             if not keep_owner:
                 values["user_id"] = self.user.id if self.user is not None else None
-            if eud.meshtastic_id is None:
-                values["meshtastic_id"] = self._meshtastic_id(platform, takv_attrs.get("meshtastic_id"))
-            values["meshtastic_macaddr"] = takv_attrs.get("macaddr") or base64.b64encode(os.urandom(6)).decode()
             if team is not None:
                 values["team_id"] = team.id
                 values["team_role"] = bleach.clean(role) if role else None
@@ -943,15 +940,6 @@ class EudHandler(socketserver.BaseRequestHandler):
             if self.rabbit_channel is not None:
                 self._publish_eud_update(None)
         return True
-
-    @staticmethod
-    def _meshtastic_id(platform, takv_value):
-        if platform == "Meshtastic":
-            try:
-                return int(str(takv_value), 16)
-            except (TypeError, ValueError):
-                pass
-        return random.getrandbits(32)
 
     def _deliver_clear_commands(self, uid):
         """Writes a queued remote-clear command straight to the socket. Never raises."""

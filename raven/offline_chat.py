@@ -59,7 +59,8 @@ from raven.extensions import logger
 from raven.functions import iso8601_string_from_datetime
 
 ALL_CHAT_ROOMS = "All Chat Rooms"
-# Platforms that never get a dms/groups queue in EudHandler
+# Platforms that never get a dms/groups queue in EudHandler (radios bridged in by a third-party
+# gateway, see EudHandler.RELAY_PLATFORMS)
 NO_QUEUE_PLATFORMS = ("Meshtastic", "DMRCOT")
 # How long a delivered CoT stays fresh. The stored message's own stale time has usually passed
 # by the time it is delivered; its time/start and the remarks time are left as sent, so the

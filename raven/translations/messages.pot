@@ -750,9 +750,6 @@ msgstr ""
 msgid "MediaMTX is not running"
 msgstr ""
 
-msgid "Meshtastic is turned off on this server"
-msgstr ""
-
 msgid "Missing UID"
 msgstr ""
 

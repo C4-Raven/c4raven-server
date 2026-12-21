@@ -570,7 +570,6 @@ def features():
     """The optional parts of the web UI this server has turned on."""
     body = {
         "map": bool(app.config.get("RAVEN_MAP_ENABLE", True)),
-        "meshtastic": bool(app.config.get("RAVEN_ENABLE_MESHTASTIC", False)),
         "takServer": tak_mode(),
     }
     if body["takServer"]:

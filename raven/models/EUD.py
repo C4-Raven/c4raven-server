@@ -24,8 +24,8 @@ def _sent_by_device(target, **options):
 
 @dataclass
 class EUD(db.Model):
-    """A connected client: ATAK, iTAK, WinTAK, TAKX, a Meshtastic node, or a device known through
-    a federation peer. Deleting it through the ORM deletes everything it sent."""
+    """A connected client: ATAK, iTAK, WinTAK, TAKX, a radio bridged in by a gateway, or a device
+    known through a federation peer. Deleting it through the ORM deletes everything it sent."""
 
     __tablename__ = "euds"
 
@@ -42,9 +42,8 @@ class EUD(db.Model):
     user_id: Mapped[int | None] = mapped_column(ref("user.id"))
     team_id: Mapped[int | None] = mapped_column(ref("teams.id"))
     team_role: Mapped[str | None] = text()
-    meshtastic_id: Mapped[int | None] = mapped_column(BigInteger)
-    meshtastic_macaddr: Mapped[str | None] = text()
-    last_meshtastic_publish: Mapped[datetime | None] = mapped_column()
+    # euds.meshtastic_id, meshtastic_macaddr, last_meshtastic_publish, mesh_rx_at and
+    # mesh_radio_id stay in the database (unused since Meshtastic was removed in 2.5.29)
     # Provenance id of the federation peer the device was learned from; NULL for local devices
     federated_from: Mapped[str | None] = text()
     # Naive UTC time anything last arrived from the device (see raven/offline_chat.py)

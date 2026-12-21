@@ -33,13 +33,11 @@ In TAK mode Raven runs no CoT listeners of its own (no eud_handler). This servic
 
 from __future__ import annotations
 
-import base64
 import collections
 import json
 import logging
 import os
 import queue
-import random
 import signal
 import socket
 import ssl
@@ -711,10 +709,6 @@ class TakFeed:
                     team = EudHandler.get_or_create_team(bleach.clean(fields["team"]))
                     values["team_id"] = team.id
                     values["team_role"] = bleach.clean(fields["role"]) if fields.get("role") else None
-                if eud.meshtastic_id is None:
-                    values["meshtastic_id"] = random.getrandbits(32)
-                if not eud.meshtastic_macaddr:
-                    values["meshtastic_macaddr"] = base64.b64encode(os.urandom(6)).decode()
                 for key, value in values.items():
                     setattr(eud, key, value)
                 if fields.get("callsign"):

@@ -23,7 +23,8 @@ TRANSPORT_TLS = "tls"
 TRANSPORT_TCP = "tcp"
 TRANSPORT_UDP = "udp"
 
-# <takv platform> values of devices that are radios bridged onto the server by a gateway
+# <takv platform> values of devices that are radios bridged onto the server by a third-party
+# gateway (Raven has no Meshtastic support of its own since 2.5.29)
 _RADIO_PLATFORMS = {"Meshtastic": "meshtastic", "DMRCOT": "dmr"}
 
 

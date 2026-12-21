@@ -1,5 +1,5 @@
 """raven-tak-feed outbound: every Raven producer that used to reach devices through eud_handler
-(web map markers/CASEVACs, deletes of old data, Remote Clear, file shares, Meshtastic,
+(web map markers/CASEVACs, deletes of old data, Remote Clear, file shares,
 federated traffic re-routed by cot_parser, offline chat) reaches TAK through the feed with
 <marti> dests; the euds cache follows TAK's connected clients; nothing in eud_handler listens."""
 
@@ -8,7 +8,6 @@ import json
 import time
 import types
 from datetime import datetime, timezone
-from xml.etree import ElementTree as ET
 
 import pika
 import pytest
@@ -168,37 +167,6 @@ def test_queued_remote_clear_is_sent_and_stamped(feed_app, tak, running):
 
 
 # ------------------------------------------------------------------------------ other producers
-
-
-def _meshtastic(feed_app, channel):
-    from raven.controllers.meshtastic_controller import MeshtasticController
-
-    controller = MeshtasticController.__new__(MeshtasticController)
-    controller.context = types.SimpleNamespace(app=feed_app)
-    controller.meshtastic_devices = {}
-    controller.node_names = {}
-    controller.rabbit_channel = channel
-    controller.logger = feed_module.logger
-    return controller
-
-
-def test_meshtastic_traffic_reaches_its_tak_group(feed_app, tak, running, monkeypatch):
-    from raven.controllers import meshtastic_controller
-
-    feed_app.config["RAVEN_MESHTASTIC_GROUP"] = "Red"
-    channel = FeedChannel(running.feed)
-    controller = _meshtastic(feed_app, channel)
-    now, stale = _times()
-    event = ET.fromstring(
-        f'<event version="2.0" uid="!mesh01" type="a-f-G-U-C" how="m-g" time="{now}" start="{now}" '
-        f'stale="{stale}"><point lat="1" lon="2" hae="0" ce="9" le="9"/><detail>'
-        '<contact callsign="MESH01"/></detail></event>'
-    )
-    monkeypatch.setattr(controller, "protobuf_to_cot", lambda *args: event)
-    controller._convert_and_publish(object(), "!mesh01", "all", meshtastic_controller.PortNum.POSITION_APP)
-    # Red's only receiver in TAK is alpha
-    assert _dests(_one(tak, "!mesh01")[0]) == [{"uid": "ANDROID-alpha"}]
-    assert [ex for ex, _rk, _b in channel.other] == ["firehose"]
 
 
 def test_ungrouped_traffic_from_others_goes_to_anon_and_configured_groups(feed_app, tak, fake_tak):

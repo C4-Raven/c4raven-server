@@ -231,8 +231,8 @@ class DefaultConfig:
     # How often the feed reads TAK's connected clients (/Marti/api/subscriptions/all) and pings TAK
     RAVEN_TAK_FEED_POLL_SECONDS = _env_int("RAVEN_TAK_FEED_POLL_SECONDS", 15)
     RAVEN_TAK_FEED_PING_SECONDS = _env_int("RAVEN_TAK_FEED_PING_SECONDS", 30)
-    # TAK groups (comma separated) that also receive what Raven routes to __ANON__ (federated and
-    # Meshtastic traffic with no group); Raven's own web map items go to every connected client
+    # TAK groups (comma separated) that also receive what Raven routes to __ANON__ (federated
+    # traffic with no group); Raven's own web map items go to every connected client
     RAVEN_TAK_FEED_ANON_GROUPS = os.getenv("RAVEN_TAK_FEED_ANON_GROUPS", "")
     # Web login with an existing TAK file/LDAP account (checked against TAK's 8446 basic auth)
     RAVEN_TAK_LOGIN_ENABLE = _env_bool("RAVEN_TAK_LOGIN_ENABLE", "True")
@@ -256,16 +256,6 @@ class DefaultConfig:
     RAVEN_DEVICE_PROFILE_MAX_FILES = _env_int("RAVEN_DEVICE_PROFILE_MAX_FILES", 50)
     RAVEN_ENABLE_MUMBLE_AUTHENTICATION = False
     RAVEN_IP_WHITELIST = ["127.0.0.1"]
-
-    # ------------------------------------------------------------------ Meshtastic
-    # One switch for the admin-only Meshtastic page, /api/meshtastic/* (404 when off) and the MQTT
-    # bridge. Off by default.
-    RAVEN_ENABLE_MESHTASTIC = _env_bool("RAVEN_ENABLE_MESHTASTIC", "False")
-    RAVEN_MESHTASTIC_TOPIC = "raven"
-    RAVEN_MESHTASTIC_PUBLISH_INTERVAL = 30
-    RAVEN_MESHTASTIC_DOWNLINK_CHANNELS = []
-    RAVEN_MESHTASTIC_NODEINFO_INTERVAL = 3
-    RAVEN_MESHTASTIC_GROUP = "Meshtastic"
 
     # ------------------------------------------------------------------ old-data deletion window
     RAVEN_DELETE_OLD_DATA_SECONDS = _env_int("RAVEN_DELETE_OLD_DATA_SECONDS", 0)

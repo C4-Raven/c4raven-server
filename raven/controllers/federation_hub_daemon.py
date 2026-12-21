@@ -90,7 +90,6 @@ from raven.models.GroupMission import GroupMission
 from raven.models.GroupUser import GroupUser
 from raven.models.Icon import Icon
 from raven.models.Marker import Marker
-from raven.models.Meshtastic import MeshtasticChannel
 from raven.models.Mission import Mission
 from raven.models.MissionChange import MissionChange
 from raven.models.MissionContentMission import MissionContentMission

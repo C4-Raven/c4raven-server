@@ -279,9 +279,6 @@ ADMIN_ACTION_LABELS = {
     "delete_marker": "Deleted marker",
     "add_casevac": "Added CASEVAC",
     "delete_casevac": "Deleted CASEVAC",
-    # Meshtastic
-    "create_channel": "Created Meshtastic channel",
-    "delete_channel": "Deleted Meshtastic channel",
     # Scheduler
     "schedule_job": "Scheduled job",
     "modify_job": "Modified scheduled job",

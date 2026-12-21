@@ -25,7 +25,7 @@ Helper: `from raven.tak import tak_mode` -> `tak_mode()` inside an app context.
 | Federation (TAK's own) | TAK CoreConfig/FederationApi | `/Marti/api/federate*`, read-only in v1 |
 | Policy (CoreConfig, filtering, retention) | TAK | read-only views; Raven never rewrites CoreConfig |
 | Web admin accounts | Raven DB | as today, plus optional login with a TAK account (below) |
-| Video streams/recordings (mediamtx), Remote Clear, Meshtastic, Supporting Documents, TAK.gov link, plugin update packages, Federation Hub page, security audit, error logs | Raven DB / Raven services | as today (outbound CoT goes through raven-tak-feed) |
+| Video streams/recordings (mediamtx), Remote Clear, Supporting Documents, TAK.gov link, plugin update packages, Federation Hub page, security audit, error logs | Raven DB / Raven services | as today (outbound CoT goes through raven-tak-feed) |
 
 Rule for the Raven API: **keep the same routes and response shapes** the UI already uses. In TAK
 mode the handler calls the TAK adapter instead of Raven's DB. Extra fields may be added; nothing
@@ -57,7 +57,7 @@ served, because TAK Server does it:
 |---|---|---|
 | `raven.service` | web/API (gunicorn/eventlet as today) | listens 127.0.0.1:8081 behind nginx |
 | `cot_parser.service` | unchanged | consumes RabbitMQ as today |
-| `raven-tak-feed.service` | `raven.tak.feed:main` (console script `raven_tak_feed`) | NEW. TLS client to TAK 127.0.0.1:8089 with the Raven admin cert; publishes received CoT to RabbitMQ exactly like eud_handler does (so cot_parser works unchanged) and sends Raven's outbound CoT (Remote Clear, Meshtastic, video announcements, etc.) to TAK |
+| `raven-tak-feed.service` | `raven.tak.feed:main` (console script `raven_tak_feed`) | NEW. TLS client to TAK 127.0.0.1:8089 with the Raven admin cert; publishes received CoT to RabbitMQ exactly like eud_handler does (so cot_parser works unchanged) and sends Raven's outbound CoT (Remote Clear, video announcements, etc.) to TAK |
 | `raven-tak-helper.socket` + `raven-tak-helper@.service` or a simple `raven-tak-helper.service` | `raven/tak/helper/raven_tak_helper.py` with system python3, **User=tak** | NEW. Unix socket `/run/raven-tak-helper/helper.sock` (group `raven`, 0660). Narrow ops only, see below. Needed because raven.service has NoNewPrivileges (no sudo) |
 | `mediamtx.service`, `rabbitmq-server`, nginx | as today | RabbitMQ and mediamtx API on loopback |
 | `eud_handler.service`, `eud_handler_ssl.service` | **NOT installed / disabled** | TAK owns 8089/8088 |
@@ -141,7 +141,7 @@ Same server + UI source; packaging sets TAK mode. Artifacts (setup repo):
 Install flow (all three): detect TAK Server (`/opt/tak`, `takserver` service/package, version) and stop if
 absent; detect an existing Raven install (`/crw/raven`, `/opt/raven`, `~/raven`, `raven.service`,
 `c4raven-server` package) and offer to convert it to TAK mode in place (keep its DB/extras, stop and
-disable eud_handler*); ask the normal Raven questions (domain, web map, Meshtastic, Turnstile, ...)
+disable eud_handler*); ask the normal Raven questions (domain, web map, Turnstile, ...)
 plus UI port and admin-account creation; create the raven-admin cert; never restart or reconfigure
 takserver itself. Uninstall removes Raven only (the raven-admin cert stays listed in TAK; print how
 to revoke it).

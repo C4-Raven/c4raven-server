@@ -766,17 +766,6 @@ def main(app):
 
         ensure_first_admin(app)
 
-    if app.config.get("RAVEN_ENABLE_MESHTASTIC"):
-        from raven.controllers.meshtastic_controller import MeshtasticController
-
-        controller = MeshtasticController(app.app_context())
-        # Both spellings: older code read the misspelled one
-        app.meshtastic_thread = controller
-        app.mestastic_thread = controller
-    else:
-        app.meshtastic_thread = None
-        app.mestastic_thread = None
-
     if app.config.get("RAVEN_ENABLE_MUMBLE_AUTHENTICATION"):
         try:
             if MumbleIceDaemon is None:

@@ -41,7 +41,6 @@ ADMIN_AREAS = (
     "federation_hub",
     "supporting_documents",
     "plugins",
-    "meshtastic",
     # Network page: /api/radio/* GETs (not in TAK Server mode)
     "radio_network",
     # TAK Server mode: /api/tak/status, /overview, /federation

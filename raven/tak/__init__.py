@@ -1,7 +1,7 @@
 """TAK Server mode: Raven on top of an existing TAK.gov TAK Server.
 
 TAK Server stays the source of truth for EUD users, groups, certificates, missions, data
-packages and policy. Raven's own extras (video/mediamtx, Remote Clear, Meshtastic, supporting
+packages and policy. Raven's own extras (video/mediamtx, Remote Clear, supporting
 documents, TAK.gov link, Federation Hub page, web admin accounts) keep their own data in Raven's
 database. See docs/tak-server-mode.md for the full contract.
 """

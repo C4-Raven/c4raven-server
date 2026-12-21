@@ -4,8 +4,8 @@ Every CoT the server receives (EUD connections, the web API, server jobs, the fe
 is published to the ``cot_parser`` queue. Each worker of this service takes one message at a
 time, stores the event and everything derived from it (points, GeoChat, alerts, CASEVACs,
 markers, R&B lines, stats, video feeds, Data Sync content, data package recipients), tells the
-web UI about it over Socket.IO, optionally repeats positions and chat to Meshtastic, and finally
-routes the event to its recipients through the ``groups``, ``dms`` and ``missions`` exchanges.
+web UI about it over Socket.IO, and finally routes the event to its recipients through the
+``groups``, ``dms`` and ``missions`` exchanges.
 
 Run as the ``cot_parser`` console script (systemd unit cot_parser.service).
 """
@@ -13,7 +13,6 @@ Run as the ``cot_parser`` console script (systemd unit cot_parser.service).
 import json
 import logging
 import os
-import random
 import re
 import sys
 import time
@@ -27,12 +26,10 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 import bleach
 import pika
 import sqlalchemy.exc
-import unishox2
 import yaml
 from bs4 import BeautifulSoup
 from flask import Flask, jsonify
 from flask_security import SQLAlchemyUserDatastore
-from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
 from sqlalchemy import select, update
 
 from raven import metrics
@@ -50,9 +47,6 @@ from raven.functions import (
     get_battle_dimension,
     iso8601_string_from_datetime,
 )
-from raven.proto import atak_pb2
-
-BROADCAST_NUM = 0xFFFFFFFF
 
 LOG_FORMAT = (
     "[%(asctime)s] - cot_parser[%(process)d] - %(module)s - %(funcName)s - %(lineno)d - %(levelname)s - %(message)s"
@@ -224,23 +218,6 @@ def _scalar(value) -> float:
     return float(item() if item is not None else value)
 
 
-def _compress(text) -> bytes:
-    return unishox2.compress(text or "")[0]
-
-
-def _tak_group(team_name, role):
-    group = atak_pb2.Group()
-    try:
-        group.team = atak_pb2.Team.Value((team_name or "Cyan").replace(" ", "_"))
-    except ValueError:
-        group.team = atak_pb2.Team.Value("Cyan")
-    try:
-        group.role = atak_pb2.MemberRole.Value((role or "TeamMember").replace(" ", ""))
-    except ValueError:
-        group.role = atak_pb2.MemberRole.Value("TeamMember")
-    return group
-
-
 def setup_logging(app):
     level = logging.DEBUG if app.config.get("DEBUG") else logging.INFO
     logger.setLevel(level)
@@ -322,7 +299,6 @@ from raven.models.Group import Group  # noqa: E402
 from raven.models.GroupUser import GroupUser  # noqa: E402
 from raven.models.Icon import Icon  # noqa: E402
 from raven.models.Marker import Marker  # noqa: E402
-from raven.models.Meshtastic import MeshtasticChannel  # noqa: E402
 from raven.models.Mission import Mission  # noqa: E402
 from raven.models import MissionChange as mission_change_module  # noqa: E402
 from raven.models.MissionUID import MissionUID  # noqa: E402
@@ -636,14 +612,6 @@ class CoTController:
                 stored = self.db.session.get(Point, point_pk)
                 self._emit("point", stored.to_json())
 
-            if self.config.get("RAVEN_ENABLE_MESHTASTIC"):
-                try:
-                    self._publish_position(event, uid, point_pk)
-                except Exception as e:
-                    self.db.session.rollback()
-                    self.logger.error(f"Failed to publish position to Meshtastic: {e}")
-                    self.logger.debug(traceback.format_exc())
-
             return point_pk
 
     @staticmethod
@@ -700,12 +668,6 @@ class CoTController:
             except (sqlalchemy.exc.IntegrityError, sqlalchemy.exc.DataError) as e:
                 session.rollback()
                 self.logger.debug(f"GeoChat {event['uid']} not stored: {e}")
-
-            if self.context.app.config.get("RAVEN_ENABLE_MESHTASTIC"):
-                try:
-                    self._publish_geochat(event, chat, chatgrp, text)
-                except Exception as e:
-                    self.logger.error(f"Failed to publish MQTT message: {e}")
 
             group_owner = str(chat.attrs.get("groupOwner", "")).lower() == "true"
             for name, value in chatgrp.attrs.items():
@@ -1378,143 +1340,6 @@ class CoTController:
                     channel.close()
                 except pika.exceptions.AMQPError:
                     pass
-
-    # --- Meshtastic ---------------------------------------------------------------------------
-
-    def _meshtastic_id_of(self, uid):
-        eud = self.db.session.execute(select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
-        if eud is not None and eud.meshtastic_id:
-            return int(eud.meshtastic_id)
-        return random.getrandbits(32)
-
-    def get_protobuf(self, payload, uid=None, from_id=None, to_id=BROADCAST_NUM, channel_id="LongFast"):
-        if isinstance(from_id, str):
-            sender = int(from_id.lstrip("!"), 16)
-        elif isinstance(from_id, int):
-            sender = from_id
-        elif uid:
-            with self.context:
-                sender = self._meshtastic_id_of(uid)
-        else:
-            sender = random.getrandbits(32)
-
-        packet = mesh_pb2.MeshPacket()
-        packet.id = random.getrandbits(32)
-        setattr(packet, "from", sender & 0xFFFFFFFF)
-        packet.to = to_id
-        packet.want_ack = False
-        packet.hop_limit = 3
-        packet.decoded.CopyFrom(payload)
-
-        envelope = mqtt_pb2.ServiceEnvelope()
-        envelope.packet.CopyFrom(packet)
-        envelope.channel_id = channel_id
-        envelope.gateway_id = "Raven"
-        return envelope
-
-    def get_meshtastic_channels(self):
-        with self.context:
-            return list(
-                self.db.session.execute(
-                    select(MeshtasticChannel.name).where(MeshtasticChannel.downlink_enabled.is_(True))
-                ).scalars()
-            )
-
-    def publish_to_meshtastic(self, body):
-        """Publishes a ServiceEnvelope once per downlink-enabled channel."""
-        topic = self.config.get("RAVEN_MESHTASTIC_TOPIC", "raven")
-        for channel_name in self.get_meshtastic_channels():
-            envelope = mqtt_pb2.ServiceEnvelope()
-            envelope.CopyFrom(body)
-            envelope.channel_id = channel_name
-            self._publish("amq.topic", f"{topic}.2.e.{channel_name}.outgoing", envelope.SerializeToString())
-
-    def _publish_position(self, event, uid, point_pk):
-        if not uid:
-            return
-        session = self.db.session
-        eud = session.execute(select(EUD).where(EUD.uid == uid)).scalar_one_or_none()
-        if eud is None or eud.platform == "Meshtastic":
-            return
-
-        now = _now()
-        interval = int(self.config.get("RAVEN_MESHTASTIC_PUBLISH_INTERVAL", 30))
-        if eud.last_meshtastic_publish and (now - eud.last_meshtastic_publish).total_seconds() < interval:
-            return
-        eud.last_meshtastic_publish = now
-        session.commit()
-
-        point = session.get(Point, point_pk)
-        timestamp = point.timestamp.replace(tzinfo=timezone.utc) if point.timestamp.tzinfo is None else point.timestamp
-        course = int(float(point.course)) if point.course else 0
-        speed = int(float(point.speed)) if point.speed else 0
-        speed = speed if speed >= 0 else 0
-        altitude = int(float(point.hae)) if point.hae is not None else 0
-
-        position = mesh_pb2.Position(
-            latitude_i=int(point.latitude / 1e-7),
-            longitude_i=int(point.longitude / 1e-7),
-            altitude=altitude,
-            timestamp=int(timestamp.timestamp()),
-            ground_track=course,
-            ground_speed=speed,
-            seq_number=1,
-            precision_bits=32,
-        )
-        data = mesh_pb2.Data(portnum=portnums_pb2.POSITION_APP, payload=position.SerializeToString())
-        self.publish_to_meshtastic(self.get_protobuf(data, uid=uid))
-
-        tak_packet = atak_pb2.TAKPacket()
-        tak_packet.is_compressed = True
-        tak_packet.contact.device_callsign = _compress(eud.uid)
-        tak_packet.contact.callsign = _compress(eud.callsign)
-        tak_packet.group.CopyFrom(_tak_group(eud.team.name if eud.team else None, eud.team_role))
-        if point.battery is not None:
-            tak_packet.status.battery = int(float(point.battery))
-        tak_packet.pli.latitude_i = int(point.latitude * 1e7)
-        tak_packet.pli.longitude_i = int(point.longitude * 1e7)
-        tak_packet.pli.altitude = altitude
-        tak_packet.pli.speed = speed
-        tak_packet.pli.course = course
-        data = mesh_pb2.Data(portnum=portnums_pb2.ATAK_PLUGIN, payload=tak_packet.SerializeToString())
-        from_id = int(eud.meshtastic_id) if eud.meshtastic_id else None
-        self.publish_to_meshtastic(self.get_protobuf(data, uid=uid, from_id=from_id))
-
-    def _publish_geochat(self, event, chat, chatgrp, text):
-        sender_uid = chatgrp["uid0"]
-        eud = self.db.session.execute(select(EUD).where(EUD.uid == sender_uid)).scalar_one_or_none()
-
-        tak_packet = atak_pb2.TAKPacket()
-        tak_packet.is_compressed = True
-        tak_packet.contact.device_callsign = _compress(sender_uid)
-        tak_packet.contact.callsign = _compress(eud.callsign if eud else "")
-        tak_packet.group.CopyFrom(
-            _tak_group(eud.team.name if eud is not None and eud.team else None, eud.team_role if eud else None)
-        )
-        tak_packet.chat.message = _compress(text)
-
-        plain_text = False
-        dest = event.find("dest")
-        if dest and dest.attrs.get("callsign") and dest.attrs.get("callsign") == chat.attrs.get("chatroom"):
-            to = chat["id"]
-            try:
-                to_id = int(to.lstrip("!"), 16)
-                plain_text = True
-            except ValueError:
-                to_id = BROADCAST_NUM
-        else:
-            to = chat["chatroom"]
-            to_id = BROADCAST_NUM
-            plain_text = to == "All Chat Rooms"
-        tak_packet.chat.to = to
-
-        if plain_text:
-            data = mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP, payload=text.encode("utf-8"))
-        else:
-            data = mesh_pb2.Data(portnum=portnums_pb2.ATAK_PLUGIN, payload=tak_packet.SerializeToString())
-
-        from_id = int(eud.meshtastic_id) if eud is not None and eud.meshtastic_id else None
-        self.publish_to_meshtastic(self.get_protobuf(data, uid=sender_uid, from_id=from_id, to_id=to_id))
 
 
 def main():
