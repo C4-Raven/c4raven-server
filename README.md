@@ -10,7 +10,7 @@
 
 <p align="center">
   Run your own Team Awareness Kit server for ATAK, iTAK, WinTAK and TAKX,
-  with 2FA, a built-in certificate authority and a modern web console.
+  with a built-in certificate authority, optional 2FA and a modern web console.
 </p>
 
 <p align="center">
@@ -56,7 +56,8 @@
 open-source, self-hosted TAK server.** It speaks the TAK protocols to ATAK,
 iTAK, WinTAK, TAKX and other TAK clients, stores their data, and serves the
 REST API that the [Raven UI](https://github.com/C4-Raven/c4raven-ui) web
-console runs on. It runs on your own hardware, with or without internet.
+console runs on. It runs on your own Ubuntu or Rocky Linux server, or in Podman or Docker,
+with or without internet.
 
 This repo is the Python backend. To install a server, use
 [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup).
@@ -71,7 +72,7 @@ This repo is the Python backend. To install a server, use
 
 | | |
 | --- | --- |
-| **Secure by default** | Two-factor login with an authenticator app, a built-in certificate authority, certificate revocation, login lockout and an audit trail |
+| **Secure by default** | A built-in certificate authority, certificate revocation, login lockout, an audit trail, and optional two-factor login with an authenticator app |
 | **Every TAK client** | ATAK, WinTAK, iTAK, TAKAware, TAKX, CloudTAK and PyTAK over TCP, TLS and UDP |
 | **One-scan onboarding** | QR-code enrollment for ATAK and WinTAK, even for devices that reach the server by a bare VPN IP; iTAK imports a connection package |
 | **Group isolation** | Groups decide who sees whom; data packages never leak between groups |
