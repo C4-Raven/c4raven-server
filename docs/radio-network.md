@@ -43,7 +43,7 @@ ICMP ping uses an unprivileged ICMP socket, so the service user's group must be 
 
 ## Privacy and access
 
-Raven stores the address each device last connected from (`euds.last_ip`). It keeps the
+CROW stores the address each device last connected from (`euds.last_ip`). It keeps the
 address after the device disconnects, so that a lost radio can still be pinged.
 
 - Full administrators can do everything.

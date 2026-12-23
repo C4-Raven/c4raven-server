@@ -6,12 +6,16 @@
   </picture>
 </p>
 
-<h3 align="center">The security-hardened, self-hosted TAK server</h3>
+# CROW: free, open-source TAK server (server source)
 
-<p align="center">
-  Run your own Team Awareness Kit server for ATAK, iTAK, WinTAK and TAKX,
-  with a built-in certificate authority, optional 2FA and a modern web console.
-</p>
+**CROW is the free, open-source, self-hosted TAK (Team Awareness Kit) server by
+C4 Raven**, for ATAK, iTAK, WinTAK and TAKX. This repo is the server itself, in
+Python. To install CROW, use
+[c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup#install)
+or follow the [install guide](https://c4-raven.github.io/install.html).
+
+The commands, file names, services and some screens still say `raven` or
+**Raven**. That is the same software: CROW.
 
 <p align="center">
   <a href="https://c4-raven.github.io"><img src="https://img.shields.io/badge/docs-c4--raven.github.io-0b7285?style=flat-square" alt="Documentation"></a>
@@ -30,7 +34,7 @@
   <a href="#development"><strong>Development</strong></a> ·
   <a href="https://c4-raven.github.io/guide/"><strong>User guide</strong></a> ·
   <a href="CHANGELOG.md"><strong>Changelog</strong></a> ·
-  <a href="https://github.com/C4-Raven/c4raven-ui"><strong>Raven UI</strong></a> ·
+  <a href="https://github.com/C4-Raven/c4raven-ui"><strong>CROW web console</strong></a> ·
   <a href="https://discord.gg/CxwzMQChP3"><strong>Discord</strong></a>
 </p>
 
@@ -50,17 +54,13 @@
 
 ---
 
-# Raven
-
-**Raven is the server behind [C4 Raven](https://c4raven.net): a free,
-open-source, self-hosted TAK server.** It speaks the TAK protocols to ATAK,
-iTAK, WinTAK, TAKX and other TAK clients, stores their data, and serves the
-REST API that the [Raven UI](https://github.com/C4-Raven/c4raven-ui) web
-console runs on. It runs on your own Ubuntu or Rocky Linux server, or in Podman or Docker,
-with or without internet.
-
-This repo is the Python backend. To install a server, use
-[c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup).
+The server speaks the TAK protocols to ATAK, iTAK, WinTAK, TAKX and other TAK
+clients, stores their data, and serves the REST API that the [web
+console](https://github.com/C4-Raven/c4raven-ui) runs on. It runs on your own
+Ubuntu or Rocky Linux server, or in Podman or Docker, with or without
+internet. New to TAK? Read [what a TAK server
+is](https://c4-raven.github.io/what-is-a-tak-server.html), or see [how CROW
+compares](https://c4-raven.github.io/compare.html).
 
 > [!TIP]
 > **Looking for the guides?** The [User Guide](https://c4-raven.github.io/guide/)
@@ -73,7 +73,7 @@ This repo is the Python backend. To install a server, use
 | | |
 | --- | --- |
 | **Secure by default** | A built-in certificate authority, certificate revocation, login lockout, an audit trail, and optional two-factor login with an authenticator app |
-| **Every TAK client** | ATAK, WinTAK, iTAK, TAKAware, TAKX, CloudTAK and PyTAK over TCP, TLS and UDP |
+| **Every TAK client** | ATAK, WinTAK, iTAK, TAKAware, TAKX, CloudTAK and PyTAK over TLS. The plain TCP and UDP ports are off by default |
 | **One-scan onboarding** | QR-code enrollment for ATAK and WinTAK, even for devices that reach the server by a bare VPN IP; iTAK imports a connection package |
 | **Group isolation** | Groups decide who sees whom; data packages never leak between groups |
 | **Users online dot** | The Users page shows who is online now; users relayed by a Federation Hub partner show as online with a "Federated from" badge |
@@ -82,7 +82,7 @@ This repo is the Python backend. To install a server, use
 | **Video built in** | Streaming and recording through MediaMTX, playable in the browser; TAKX gets full `rtsp://` addresses |
 | **Device management** | ATAK plugin updates (including from a linked TAK.gov account), device profiles, data packages and missions |
 | **Remote Clear** | Wipe ATAK on a lost device with a signed command, through the [CROW Remote Clear plugin](https://github.com/C4-Raven/c4raven-clear-plugin) ([download](https://c4-raven.github.io/plugins.html)) |
-| **Federation** | Link to other Raven servers and TAK.gov TAK Servers through Federation Hub, managed from the web UI, with **Users routing** to choose exactly who shares with each partner |
+| **Federation** | Link to other CROW servers and TAK.gov TAK Servers through Federation Hub, managed from the web UI, with **Users routing** to choose exactly who shares with each partner |
 | **On top of TAK Server** | Optionally run as the web UI and extras over an existing TAK.gov TAK Server, which keeps its users, groups and certificates ([docs](docs/tak-server-mode.md)) |
 
 What changed in each release is in the [CHANGELOG](CHANGELOG.md). The current
@@ -91,10 +91,10 @@ release is **v2.5.29** (21 December 2026).
 ## Install
 
 Use **[c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup)**.
-It installs Raven, the web UI, PostgreSQL, RabbitMQ, nginx and MediaMTX with one
+It installs CROW, the web UI, PostgreSQL, RabbitMQ, nginx and MediaMTX with one
 command on Ubuntu 24.04, 25.10 or 26.04 or on Rocky / Alma / RHEL 9, from a
-`.deb` or `.rpm`, in a container, or with no internet at all. You need at least
-**20 GB free disk** and 4 GB of memory.
+`.deb`, in a container, or with no internet at all. You need at least
+**20 GB free disk** and 4 GB of memory. On Ubuntu:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/C4-Raven/c4raven-server-setup/master/install.sh | bash
@@ -113,7 +113,7 @@ cd ~/c4raven-updater && git pull --ff-only && ./update.sh
 
 ## Development
 
-Raven is a Flask app managed with [Poetry](https://python-poetry.org/), for
+CROW is a Flask app managed with [Poetry](https://python-poetry.org/), for
 Python 3.11 to 3.14. It needs PostgreSQL and RabbitMQ to run.
 
 ```
@@ -135,7 +135,7 @@ poetry run pytest
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | Processes, groups and visibility, the Federation Hub proxy, development |
 | [docs/radio-network.md](docs/radio-network.md) | The Network page: radio networks, device health, probes, privacy, API |
-| [docs/tak-server-mode.md](docs/tak-server-mode.md) | Raven on an existing TAK.gov TAK Server |
+| [docs/tak-server-mode.md](docs/tak-server-mode.md) | CROW on an existing TAK.gov TAK Server |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 The version comes from the latest `vX.Y.Z` git tag.
@@ -145,8 +145,8 @@ The version comes from the latest `vX.Y.Z` git tag.
 | Repo | What it is |
 | --- | --- |
 | [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup) | **Start here.** Installers, requirements, connecting devices, FAQ |
-| [c4raven-ui](https://github.com/C4-Raven/c4raven-ui) | The Raven web console |
-| [c4raven-updater](https://github.com/C4-Raven/c4raven-updater) | Update an existing Raven server in one command |
+| [c4raven-ui](https://github.com/C4-Raven/c4raven-ui) | The CROW web console |
+| [c4raven-updater](https://github.com/C4-Raven/c4raven-updater) | Update an existing CROW server in one command |
 | [federation-hub-setup](https://github.com/C4-Raven/federation-hub-setup) | Install TAK Server Federation Hub, online or offline |
 | [c4raven-clear-plugin](https://github.com/C4-Raven/c4raven-clear-plugin) | ATAK plugin for Remote Clear |
 | [c4-raven.github.io](https://github.com/C4-Raven/c4-raven.github.io) | The [documentation site](https://c4-raven.github.io) and [free ATAK plugins](https://c4-raven.github.io/plugins.html) |

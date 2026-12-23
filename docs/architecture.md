@@ -1,18 +1,21 @@
 # Architecture
 
-How the Raven server is put together, for developers and auditors. The
+How CROW, the free, open-source TAK server by C4 Raven, is put together, for
+developers and auditors. The
 [README](../README.md) has the overview.
 
-Three separate processes run from this same package, each with its own
-`poetry` entry point:
+Separate processes run from this same package, each with its own `poetry`
+entry point:
 
 | Entry point | What it runs |
 | --- | --- |
 | `raven` | The main Flask/SocketIO app — the REST API the UI talks to, the web login flow, and everything under `raven/blueprints/`. |
 | `eud_handler` | Accepts TCP/SSL connections from ATAK/WinTAK/iTAK devices and other CoT clients. |
 | `cot_parser` | Consumes CoT messages off RabbitMQ and persists them (points, routes, alerts, CasEvac, etc.) via the models in `raven/models/`. |
+| `fedhub_bridge` | Connects this server to its Federation Hub (optional). |
+| `raven_tak_feed` | [TAK Server mode](tak-server-mode.md) only: the CoT feed from TAK Server. |
 
-All three read the same `config.yml` and share the same database via
+They all read the same `config.yml` and share the same database via
 SQLAlchemy models. Database schema changes go through Alembic migrations in
 `raven/migrations/versions/` — the app runs pending migrations itself on
 startup, there's no separate manual migration step in normal operation.
@@ -46,16 +49,15 @@ Three kinds of group all feed into that same mechanism:
   diagram in each group's edit modal on the Groups page
   (`get_user_visibility`/`set_user_visibility` in `group_api.py`) when an
   admin connects two specific users without wanting a whole named group for
-  just that pair. Named `__uv__<userA>__<userB>` (usernames sorted, see
-  `PAIRWISE_PREFIX`/`_pairwise_group_name`), with both directions on both
+  just that pair. Named `Link: <userA> and <userB>` (see `PAIRWISE_PREFIX` in
+  `raven/group_policy.py`; older servers used `__uv__<userA>__<userB>`), with both directions on both
   users for a mutual ("solid") connection, or one user `IN`-only and the
   other `OUT`-only for a one-way ("dotted") one. These are meant to be
   managed only through the diagram's connect/disconnect actions (each one's
   `description` says as much), but they're ordinary `GroupUser` rows like
   any other — visible and, if truly necessary, editable the same way.
 - **`__ANON__`** — the one default every new user gets automatically
-  (`_add_to_anon_group` in `user_api.py`'s `create_user`, and the
-  `user_registered` signal handler in `app.py` for self-registration): both
+  (in `user_api.py`'s `create_user`; there is no self-registration): both
   directions, so new users can see and be seen by each other without an
   admin connecting them first. It's also cot_parser's fallback destination
   for a sender with no `IN` group at all. This only applies going forward —
@@ -85,20 +87,20 @@ of that pipeline.
 
 > [!NOTE]
 > Federation Hub itself is licensed TAK software and is not bundled. To use
-> it, download `takserver-fed-hub_<version>_all.deb` (or the Docker `.zip`)
-> from [TAK.gov](https://tak.gov) into `~/Downloads` before running the
-> installer, which then sets it up for you. See
-> [Federation Hub in the setup instructions](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/install-details.md#federation-hub).
+> it, download `takserver-fed-hub_<version>_all.deb` (on Rocky, the `.rpm`; or
+> the Docker `.zip`) from [TAK.gov](https://tak.gov) into `~/Downloads` before
+> running the installer, which then sets it up for you. See [Federation Hub in
+> the setup
+> instructions](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/install-details.md#federation-hub).
 >
-> To link Raven to a TAK Server (one that runs its own TAK Federation Hub)
-> step by step, see
-> [Connect Raven to a TAK Server](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/federation-tak-server.md).
+> To link CROW to a TAK Server (one that runs its own TAK Federation Hub) step
+> by step, see [Connect CROW to a TAK
+> Server](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/federation-tak-server.md).
 
 `raven/blueprints/raven_api/federation_hub_api.py` proxies Federation Hub's
 own admin REST API (connections, broker metrics, CA trust groups,
-federations/policy) so the Raven UI's Federation Hub
-tab
-can manage it with just a normal Raven admin login. Federation Hub's native
+federations/policy) so the CROW web console's Federation Hub tab
+can manage it with just a normal CROW admin login. Federation Hub's native
 console requires an mTLS client certificate for every request; this blueprint
 holds that certificate on the server side (configured via
 `RAVEN_FEDHUB_*` settings in `defaultconfig.py`) and makes the calls on the
