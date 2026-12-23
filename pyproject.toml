@@ -71,7 +71,7 @@ soupsieve = "^4.0.0"
 cryptography = ">=50.0.0,<52"
 dnspython = "^2.9.2"
 pillow = "^13.0.0"
-filelock = "^4.2.1"
+filelock = "^4.3.0"
 
 [tool.poetry.group.dev.dependencies]
 isort = "^7.0.0"
