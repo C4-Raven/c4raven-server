@@ -6,13 +6,14 @@ This program is derived from OpenTAKServer
   https://github.com/brian7704/OpenTAKServer
   Licensed under the GNU General Public License v3.0
 
-C4 Raven forked the original work in August 2026 and has substantially
-modified and extended it since, including rewriting and renaming its
-modules. These modifications are also licensed under GPL-3.0-or-later.
-See LICENSE for the full text.
+C4 Raven forked the original work in August 2026 and thanks its authors for
+the foundation. Since then C4 Raven has rewritten and extended almost all of
+the code. It remains a work based on OpenTAKServer. These modifications are
+also licensed under GPL-3.0-or-later. See LICENSE for the full text.
 
 ORIGINAL C4 RAVEN WORK
-These parts were written by C4 Raven and contain no OpenTAKServer code.
+These parts were written by C4 Raven and contain no OpenTAKServer code
+beyond short common idioms, apart from the exception noted under the list.
 They are C4 Raven's copyright and are licensed under GPL-3.0-or-later
 as part of this program:
 
@@ -45,6 +46,10 @@ as part of this program:
                           raven/models/serialization.py
   Tests                   tests/test_*.py (except where they test upstream
                           behaviour), README.md, vendor/README.md
+
+Exception: the logging and app start-up code at the end of
+raven/controllers/federation_hub_daemon.py (setup_logging, its log
+handlers and create_app) is adapted from OpenTAKServer.
 
 Everything else in raven/ is derived from OpenTAKServer.
 

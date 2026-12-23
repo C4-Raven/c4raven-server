@@ -165,9 +165,12 @@ The version comes from the latest `vX.Y.Z` git tag.
 
 GPL-3.0-or-later (see [LICENSE](LICENSE)).
 
-Raven is built on [OpenTAKServer](https://github.com/brian7704/OpenTAKServer)
-by Brian Wallen and contributors (GPL-3.0), with our thanks, and has been
-substantially extended by C4 Raven since August 2026. See [NOTICE](NOTICE).
+Raven began as a fork of [OpenTAKServer](https://github.com/brian7704/OpenTAKServer)
+by Brian Wallen and contributors (GPL-3.0), and we thank them for the
+foundation. Since August 2026, C4 Raven has rewritten and extended almost all
+of the code, and added its own Federation Hub support, security features,
+onboarding and a redesigned web interface. The Federation Hub integration is
+C4 Raven's own work, not part of OpenTAKServer. See [NOTICE](NOTICE).
 
 ATAK, iTAK, WinTAK and TAK are products of the TAK Product Center; C4 Raven is
 not affiliated with or endorsed by it.
