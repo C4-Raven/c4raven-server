@@ -165,7 +165,7 @@ The version comes from the latest `vX.Y.Z` git tag.
 
 GPL-3.0-or-later (see [LICENSE](LICENSE)).
 
-Raven began as a fork of [OpenTAKServer](https://github.com/brian7704/OpenTAKServer)
+CROW began as a fork of [OpenTAKServer](https://github.com/brian7704/OpenTAKServer)
 by Brian Wallen and contributors (GPL-3.0), and we thank them for the
 foundation. Since August 2026, C4 Raven has rewritten and extended almost all
 of the code, and added its own Federation Hub support, security features,
