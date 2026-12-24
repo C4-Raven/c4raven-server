@@ -12,7 +12,8 @@
 C4 Raven**, for ATAK, iTAK, WinTAK and TAKX. This repo is the server itself, in
 Python. To install CROW, use
 [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup#install)
-or follow the [install guide](https://c4-raven.github.io/install.html).
+or follow [How to self-host a TAK server](https://c4-raven.github.io/self-host-tak-server.html),
+the full guide with a picture of every screen.
 
 The commands, file names, services and some screens still say `raven` or
 **Raven**. That is the same software: CROW.
@@ -94,7 +95,9 @@ Use **[c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup)**
 It installs CROW, the web UI, PostgreSQL, RabbitMQ, nginx and MediaMTX with one
 command on Ubuntu 24.04, 25.10 or 26.04 or on Rocky / Alma / RHEL 9, from a
 `.deb`, in a container, or with no internet at all. You need at least
-**20 GB free disk** and 4 GB of memory. On Ubuntu:
+**20 GB free disk** and 4 GB of memory. First time? Follow
+[the full guide with pictures](https://c4-raven.github.io/self-host-tak-server.html).
+On Ubuntu:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/C4-Raven/c4raven-server-setup/master/install.sh | bash
